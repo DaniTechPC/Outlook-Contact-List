@@ -134,4 +134,63 @@ class WindowTests(unittest.TestCase):
             self.assertTrue(image.transparency_get(0,0))
             self.assertGreater(min(image.get(12,12)),235)
 
+    def test_five_speed_dial_rows_and_alphabetical_order(self):
+        a=self.app
+        names=['Zoe Jones','Charlie Smith','alice Adams','Frank Mills','Bob Brown','Debra Lane']
+        a.raw_contacts=[{'id':str(i+10),'name':name,'quick_name':name,'company':str(9-i),'phones':['3105550101'],'email':'','source':'demo'} for i,name in enumerate(names)]
+        a.apply_preferences()
+        self.assertEqual(a.sort_key,'name'); self.assertFalse(a.sort_reverse)
+        expected=sorted(a.raw_contacts,key=lambda c:c['name'].casefold())
+        self.assertEqual(a.tree.get_children(),tuple(c['id'] for c in expected))
+        for c in a.raw_contacts: a.add_group('Favorites',c)
+        a.toggle_dock(); self.pump()
+        rows=a.inner.winfo_children()
+        shown=[row.winfo_children()[0].winfo_children()[0].cget('text') for row in rows]
+        self.assertEqual(shown,[c['name'] for c in expected])
+        self.assertEqual(len(rows),6)
+        self.assertLessEqual(rows[4].winfo_y()+rows[4].winfo_height(),a.canvas.winfo_height())
+        self.assertGreaterEqual(rows[5].winfo_y(),a.canvas.winfo_height())
+        self.assertLess(a.dock_scroll.get()[1],1.0)
+        a.sort_by('name'); self.assertEqual(a.tree.get_children(),tuple(c['id'] for c in reversed(expected)))
+        a.sort_by('company'); a.render_dock(); self.pump()
+        self.assertEqual([row.winfo_children()[0].winfo_children()[0].cget('text') for row in a.inner.winfo_children()],shown)
+        a.dock_query.set('Smith'); self.pump()
+        self.assertEqual(len(a.inner.winfo_children()),1)
+        a.dock_clear_search.invoke(); self.pump()
+        self.assertEqual(len(a.inner.winfo_children()),6)
+
+    def test_native_resize_does_not_rebuild_contacts(self):
+        a=self.app; r=self.root
+        if sys.platform.startswith('linux'):
+            r.attributes('-zoomed',False)
+        else:
+            r.state('normal')
+        self.pump(.3)
+        a.raw_contacts=[{'id':str(i),'name':f'Contact {i:04d}','company':'Example company','phones':['3105550101'],'email':'','source':'demo'} for i in range(1,1314)]
+        a.apply_preferences(); self.pump()
+        self.assertNotIn('resize_columns',r.bind('<Configure>'))
+        self.assertEqual(a.tree.bind('<Configure>'),'')
+        self.assertEqual(a.tabs_canvas.bind('<Configure>'),'')
+        with patch.object(a,'render',wraps=a.render) as render, patch.object(a,'render_dock',wraps=a.render_dock) as dock, patch.object(a,'tab_scroll',wraps=a.tab_scroll) as tabs:
+            observed=set()
+            for width in (620,800,1150,650,1000)*4:
+                r.geometry(f'{width}x600+30+30'); self.pump(.06); observed.add(r.winfo_width())
+            self.assertGreaterEqual(len(observed),4)
+            self.pump(.1)
+            render.assert_not_called(); dock.assert_not_called(); tabs.assert_not_called()
+        self.assertEqual(len(a.tree.get_children()),1313)
+        self.assertTrue(a.tabs_scroll.winfo_ismapped())
+        r.geometry('620x600+30+30'); self.pump(.15)
+        a.tree.column("name",width=a.tree.winfo_width()+200,stretch=False); self.pump(.15)
+        self.assertLess(a.hscroll.get()[1],1.0)
+        a.vscroll.event_generate('<Enter>'); self.pump(.05)
+        a.scroll_tree('y','moveto',0.4); self.pump(.05)
+        self.assertGreater(a.vscroll.get()[0],0.0)
+        a.scroll_tree('x','moveto',0.3); self.pump(.05)
+        self.assertGreater(a.hscroll.get()[0],0.0)
+        # No unnecessary list rebuild on a successful unchanged refresh.
+        records=list(a.raw_contacts)
+        with patch.object(cm,'load_sources',return_value=(records,a.demo,a.profile,None,{},[])), patch.object(a,'render',wraps=a.render) as render:
+            a.reload_sources(); render.assert_not_called()
+
 if __name__=='__main__':unittest.main(verbosity=2)

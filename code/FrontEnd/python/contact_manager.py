@@ -1,6 +1,7 @@
 """Single-window Contacts Manager and persistent, collapsible Speed Dial."""
+# v0.4.10: five-row Speed Dial and independent alphabetical ordering.
 import csv, ctypes, os, queue, re, threading, tkinter as tk, webbrowser
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, font as tkfont
 from graph_client import Graph
 from teams_call import call_url
 from app_paths import CONTACTS_DIR, runtime_config
@@ -93,9 +94,10 @@ class App:
 
         searchbar=tk.Frame(root,bg=BG,padx=22); searchbar.pack(fill='x',pady=(12,8))
         self.query=tk.StringVar(); self.query.trace_add('write',lambda *_:self.render())
-        search_field=tk.Frame(searchbar,bg=BG); search_field.pack(side='left',fill='x',expand=True,padx=(0,10))
-        self.entry=ttk.Entry(search_field,textvariable=self.query,font=(FONT,13,'bold'),style='Search.TEntry')
-        self.entry.pack(fill='x')
+        # A solid native entry avoids stretching a nine-slice image on every resize.
+        search_field=tk.Frame(searchbar,bg=PANEL,bd=0,highlightthickness=0); search_field.pack(side='left',fill='x',expand=True,padx=(0,10))
+        self.entry=tk.Entry(search_field,textvariable=self.query,font=(FONT,13,'bold'),bg=PANEL,fg=WHITE,insertbackground=WHITE,relief='flat',bd=0,highlightthickness=0,selectbackground=ACCENT,selectforeground=WHITE)
+        self.entry.pack(fill='x',padx=(12,40),ipady=9)
         self.clear_search=self.search_clear_button(search_field,self.entry,self.query)
         self.placeholder(self.entry,self.query)
         # Transparent, antialiased refresh icon; no button tile or outline.
@@ -111,11 +113,12 @@ class App:
         tabs_left=tk.Frame(tabs,bg=BG); tabs_left.pack(side='left',fill='both',expand=True)
         self.tabs_canvas=tk.Canvas(tabs_left,bg=BG,height=44,highlightthickness=0); self.tabs_canvas.pack(fill='x',expand=True)
         self.tabs_scroll=ttk.Scrollbar(tabs_left,orient='horizontal',style='Dark.Horizontal.TScrollbar',takefocus=False,command=self.tabs_canvas.xview)
+        # Keep the strip height stable; no pack/unpack feedback during live resize.
+        self.tabs_scroll.pack(fill='x')
         self.tabs_canvas.configure(xscrollcommand=self.tabs_scroll.set)
         self.tabs_inner=tk.Frame(self.tabs_canvas,bg=BG)
         self.tabs_id=self.tabs_canvas.create_window((0,0),window=self.tabs_inner,anchor='nw')
         self.tabs_inner.bind('<Configure>',lambda e:self.tab_scroll())
-        self.tabs_canvas.bind('<Configure>',lambda e:self.tab_scroll())
 
         self.notice=tk.Label(root,text='',bg=BG,fg=MUTED,font=(FONT,10,'bold'),anchor='w',padx=23); self.notice.pack(side='bottom',fill='x')
         content=tk.Frame(root,bg=BG,padx=22); content.pack(fill='both',expand=True,pady=(0,5))
@@ -127,12 +130,13 @@ class App:
         self.tree.tag_configure('odd',background=ALT,foreground=WHITE)
         self.tree.tag_configure('hover-even',background=ROW_HOVER,foreground=WHITE)
         self.tree.tag_configure('hover-odd',background=ALT_HOVER,foreground=WHITE)
-        self.vscroll=ttk.Scrollbar(content,orient='vertical',style='Dark.Vertical.TScrollbar',takefocus=False,command=self.tree.yview); self.vscroll.pack(side='right',fill='y')
-        self.hscroll=ttk.Scrollbar(content,orient='horizontal',style='Dark.Horizontal.TScrollbar',takefocus=False,command=self.tree.xview); self.hscroll.pack(side='bottom',fill='x')
-        self.tree.pack(side='left',fill='both',expand=True); self.tree.configure(yscrollcommand=lambda a,b:self.update_scrollbar(self.vscroll,a,b),xscrollcommand=lambda a,b:self.update_scrollbar(self.hscroll,a,b))
+        self.vscroll=ttk.Scrollbar(content,orient='vertical',style='Dark.Vertical.TScrollbar',takefocus=False,command=lambda *args:self.scroll_tree('y',*args)); self.vscroll.pack(side='right',fill='y')
+        self.hscroll=ttk.Scrollbar(content,orient='horizontal',style='Dark.Horizontal.TScrollbar',takefocus=False,command=lambda *args:self.scroll_tree('x',*args)); self.hscroll.pack(side='bottom',fill='x')
+        self.tree.pack(side='left',fill='both',expand=True); self.tree.configure(yscrollcommand=self.vscroll.set,xscrollcommand=self.hscroll.set)
         self.tree.bind('<ButtonRelease-1>',self.tree_click); self.tree.bind('<Double-1>',self.tree_double); self.tree.bind('<Button-3>',self.context); self.tree.bind('<Return>',lambda e:self.selected_call())
         self.tree.bind('<Motion>',self.tree_motion,add='+'); self.tree.bind('<Leave>',self.tree_leave,add='+')
-        self.tree.bind('<Configure>',lambda e:self.clear_hover(),add='+')
+        # The only resize-time hook is armed on demand while a hover is visible.
+        self.hover_resize_binding=None
         self.tree.bind('<MouseWheel>',lambda e:self.clear_hover(),add='+'); self.tree.bind('<Button-4>',lambda e:self.clear_hover(),add='+'); self.tree.bind('<Button-5>',lambda e:self.clear_hover(),add='+')
         self.tree.bind('<<TreeviewSelect>>',lambda e:self.clear_hover(),add='+')
         self.hover_overlay=tk.Label(self.tree,text=self.MINUS,fg=RED,bg=ROW,font=(FONT,14,'bold'),cursor='hand2',bd=0,highlightthickness=0)
@@ -147,7 +151,7 @@ class App:
         self.hide_button=self.flat_button(self.dock_header,self.MINUS,self.hide_dock,bg=GREEN,hover=ACCENT,size=13,width=2,padx=6,pady=3)
         self.hide_button.pack(side='right',padx=(0,2),pady=(2,0),anchor='ne')
 
-        self.dock_panel=tk.Frame(self.dock_body,bg=GREEN,padx=9,pady=9)
+        self.dock_panel=tk.Frame(self.dock_body,bg=GREEN,padx=9,pady=5)
         self.dock_title_button=self.flat_button(self.dock_panel,'Speed Dial  ▾',self.collapse,bg=GREEN,hover=ACCENT,size=12,padx=0,pady=4,anchor='w')
         self.dock_title_button.pack(fill='x',pady=(0,6))
         self.dock_query=tk.StringVar(); self.dock_query.trace_add('write',lambda *_:self.render_dock())
@@ -157,15 +161,23 @@ class App:
         self.dock_clear_search=self.search_clear_button(dock_search,self.dock_entry,self.dock_query)
         self.placeholder(self.dock_entry,self.dock_query)
         panel=tk.Frame(self.dock_panel,bg=GREEN); panel.pack(fill='both',expand=True)
-        self.canvas=tk.Canvas(panel,bg=GREEN,highlightthickness=0,height=255,width=330); self.canvas.pack(side='left',fill='both',expand=True)
+        # Size once from actual font metrics, so five complete rows fit at the
+        # current DPI without introducing any window-resize callbacks.
+        self.dock_name_font=tkfont.Font(root=self.root,font=(FONT,11,'bold'))
+        self.dock_phone_font=tkfont.Font(root=self.root,font=(FONT,9,'bold'))
+        probe=self.flat_button(panel,self.STAR,lambda:None,bg=ROW,hover=ROW,size=14,width=2,padx=4,pady=3)
+        self.dock_row_height=max(self.dock_name_font.metrics('linespace')+self.dock_phone_font.metrics('linespace')+1,probe.winfo_reqheight())+8
+        probe.destroy()
+        self.dock_row_gap=2
+        self.canvas=tk.Canvas(panel,bg=GREEN,highlightthickness=0,height=5*(self.dock_row_height+self.dock_row_gap),width=330); self.canvas.pack(side='left',fill='both',expand=True)
         self.dock_scroll=ttk.Scrollbar(panel,orient='vertical',style='Dark.Vertical.TScrollbar',takefocus=False,command=self.canvas.yview); self.dock_scroll.pack(side='right',fill='y'); self.canvas.configure(yscrollcommand=self.dock_scroll.set)
         self.inner=tk.Frame(self.canvas,bg=GREEN)
         self.inner_id=self.canvas.create_window((0,0),window=self.inner,anchor='nw')
         self.inner.bind('<Configure>',lambda _:self.canvas.configure(scrollregion=self.canvas.bbox('all')))
         self.canvas.bind('<Configure>',lambda e:self.canvas.itemconfigure(self.inner_id,width=e.width))
-        self.dock_notice=tk.Label(self.dock_panel,bg=GREEN,fg=WHITE,font=(FONT,9,'bold'),anchor='w'); self.dock_notice.pack(fill='x',pady=(5,3))
-        self.open_button=self.flat_button(self.dock_panel,'Open Contacts Manager',self.show,bg=GREEN,hover=ACCENT,size=11,padx=0,pady=6)
-        self.open_button.pack(fill='x',pady=(2,0))
+        self.dock_notice=tk.Label(self.dock_panel,bg=GREEN,fg=WHITE,font=(FONT,9,'bold'),anchor='w'); self.dock_notice.pack(fill='x',pady=0)
+        self.open_button=self.flat_button(self.dock_panel,'Open Contacts Manager',self.show,bg=GREEN,hover=ACCENT,size=11,padx=0,pady=3)
+        self.open_button.pack(fill='x',pady=0)
 
         self.dock.bind('<Escape>',lambda e:self.collapse()); self.dock.bind('<FocusOut>',self.focus_out,add='+'); self.dock.bind('<MouseWheel>',self.wheel,add='+'); self.dock.bind('<Button-4>',self.wheel,add='+'); self.dock.bind('<Button-5>',self.wheel,add='+')
         root.bind('<Map>',self.on_map,add='+'); root.bind('<Unmap>',self.on_unmap,add='+'); root.bind('<FocusIn>',self.on_focus,add='+'); root.bind_all('<Button-1>',self.inside_app_click,add='+')
@@ -241,39 +253,24 @@ class App:
         self.setup_scrollbars()
 
     def setup_scrollbars(self):
-        # Image-based ttk elements keep the same colors in every native state.
-        # Tk still computes the thumb size/position and handles actual dragging.
+        # Clam's compiled native elements, not stretched PNG tracks/thumbs.
+        # Both orientations have an identical palette in every state.
         for orient in ('Vertical','Horizontal'):
-            prefix='Dark.'+orient+'.Scrollbar'
+            prefix=orient+'.Scrollbar'
             style='Dark.'+orient+'.TScrollbar'
-            vertical=orient=='Vertical'
-            def image(color,thumb=False):
-                w,h=(14,24) if vertical else (24,14)
-                img=tk.PhotoImage(width=w,height=h)
-                img.put(PANEL,to=(0,0,w,h))
-                if thumb:
-                    # A visible inset grip, with a minimum length of 24px.
-                    if vertical: img.put(color,to=(3,2,w-3,h-2))
-                    else: img.put(color,to=(2,3,w-2,h-3))
-                self.images.append(img)
-                return img
-            track=image(PANEL)
-            normal=image('#53695d',True)
-            active=image('#698576',True)
-            pressed=image('#83a18f',True)
-            disabled=image('#34433b',True)
-            self.style.element_create(prefix+'.trough','image',track,border=3,sticky='nsew')
-            self.style.element_create(prefix+'.thumb','image',normal,('disabled',disabled),('pressed',pressed),('active',active),border=4,sticky='nsew')
-            self.style.layout(style,[(prefix+'.trough',{'sticky':'ns' if vertical else 'we','children':[(prefix+'.thumb',{'sticky':'nswe'})]})])
+            self.style.layout(style,[(prefix+'.trough',{'sticky':'ns' if orient=='Vertical' else 'we','children':[(prefix+'.thumb',{'sticky':'nswe'})]})])
+            self.style.configure(style,background='#53695d',troughcolor=PANEL,
+                                 bordercolor=PANEL,lightcolor='#53695d',darkcolor='#53695d',
+                                 arrowcolor=WHITE,arrowsize=14,gripcount=0,sliderlength=24)
+            colors=[('disabled','#34433b'),('pressed','#83a18f'),('active','#698576'),('!disabled','#53695d')]
+            self.style.map(style,background=colors,lightcolor=colors,darkcolor=colors,
+                           bordercolor=[('!disabled',PANEL)],troughcolor=[('!disabled',PANEL)])
 
-    def update_scrollbar(self,bar,first,last):
-        # Avoid clearing hover/reconfiguring widgets for redundant scroll events.
-        old=bar.get()
-        new=(float(first),float(last))
-        bar.set(first,last)
-        bar.state(['disabled'] if new[0]<=0 and new[1]>=1 else ['!disabled'])
-        if old!=new and (self.hover_row is not None or self.hover_action_row is not None):
-            self.clear_hover()
+    def scroll_tree(self,axis,*args):
+        # User scroll events clear an overlay; native view updates go straight
+        # to the scrollbar without additional Python state changes.
+        self.clear_hover()
+        (self.tree.yview if axis=='y' else self.tree.xview)(*args)
 
     def btn(self,parent,text,command,primary=False):
         return ttk.Button(parent,text=text,command=command,style='Primary.TButton' if primary else 'Rounded.TButton',cursor='hand2')
@@ -306,9 +303,6 @@ class App:
 
     def tab_scroll(self):
         self.tabs_canvas.configure(scrollregion=self.tabs_canvas.bbox('all'))
-        needed=self.tabs_inner.winfo_reqwidth()>self.tabs_canvas.winfo_width()
-        if needed and not self.tabs_scroll.winfo_manager(): self.tabs_scroll.pack(fill='x')
-        elif not needed and self.tabs_scroll.winfo_manager(): self.tabs_scroll.pack_forget()
 
     def render_tabs(self):
         for w in self.tabs_inner.winfo_children(): w.destroy()
@@ -427,6 +421,9 @@ class App:
             self.tree.item(row,tags=self.hover_original_tags)
         self.hover_original_tags=()
         if self.hover_overlay is not None: self.hover_overlay.place_forget()
+        if self.hover_resize_binding is not None:
+            self.tree.unbind('<Configure>',self.hover_resize_binding)
+            self.hover_resize_binding=None
 
     def tree_motion(self,e):
         self.update_tree_hover(e.x,e.y)
@@ -442,6 +439,8 @@ class App:
                 self.hover_row=row; self.hover_original_tags=self.tree.item(row,'tags')
                 tag='hover-even' if 'even' in self.hover_original_tags else 'hover-odd'
                 self.tree.item(row,tags=(tag,))
+                if self.hover_resize_binding is None:
+                    self.hover_resize_binding=self.tree.bind('<Configure>',lambda e:self.clear_hover(),add='+')
         if not action:
             self.hover_action_row=None; self.hover_overlay.place_forget(); return
         bbox=self.tree.bbox(action,'action')
@@ -676,18 +675,32 @@ class App:
         for widget in (row,info,top,sub,button):
             widget.bind('<Enter>',enter,add='+'); widget.bind('<Leave>',leave,add='+')
 
+    @staticmethod
+    def dock_sort_key(contact):
+        return ((contact.get('quick_name') or contact['name']).strip().casefold(),
+                contact['name'].casefold(), contact['id'])
+
+    @staticmethod
+    def dock_fit(text, font, width=230):
+        # Keep a two-line row even for unusually long names or numbers.
+        if font.measure(text)<=width: return text
+        suffix='…'
+        while text and font.measure(text+suffix)>width: text=text[:-1]
+        return text.rstrip()+suffix
+
     def render_dock(self):
         if not hasattr(self,'inner'): return
         for w in self.inner.winfo_children(): w.destroy()
         q=self.search_text(self.dock_query).strip(); fav=set(self.favorites()); cs={c['id']:c for c in self.contacts}
         items=[c for c in self.contacts if matches(c,q)] if q else [cs[i] for i in self.favorites() if i in cs]
+        items.sort(key=self.dock_sort_key)
         for i,c in enumerate(items[:150]):
             rowbg=ROW if i%2==0 else ALT
-            row=tk.Frame(self.inner,bg=rowbg,padx=8,pady=6); row.pack(fill='x',pady=2)
+            row=tk.Frame(self.inner,bg=rowbg,padx=8,pady=4,height=self.dock_row_height); row.pack(fill='x',pady=(0,self.dock_row_gap)); row.pack_propagate(False)
             info=tk.Frame(row,bg=rowbg,cursor='hand2'); info.pack(side='left',fill='both',expand=True)
-            top=tk.Label(info,text=c.get('quick_name') or c['name'],fg=WHITE,bg=rowbg,font=(FONT,11,'bold'),anchor='w',wraplength=230,justify='left',cursor='hand2')
+            top=tk.Label(info,text=self.dock_fit(c.get('quick_name') or c['name'],self.dock_name_font),fg=WHITE,bg=rowbg,font=self.dock_name_font,anchor='w',bd=0,pady=0,highlightthickness=0,justify='left',cursor='hand2')
             top.pack(fill='x')
-            sub=tk.Label(info,text=aligned_phone(c['phones'][0]) if c['phones'] else 'No phone number',fg=MUTED,bg=rowbg,font=(FONT,9,'bold'),anchor='w',wraplength=230,justify='left',cursor='hand2')
+            sub=tk.Label(info,text=self.dock_fit(aligned_phone(c['phones'][0]) if c['phones'] else 'No phone number',self.dock_phone_font),fg=MUTED,bg=rowbg,font=self.dock_phone_font,anchor='w',bd=0,pady=0,highlightthickness=0,justify='left',cursor='hand2')
             sub.pack(fill='x',pady=(1,0))
             for widget in (info,top,sub): widget.bind('<Button-1>',lambda e,c=c:self.call(c,self.dock))
             action=self.dock_action_button(row,rowbg,c,c['id'] in fav); action.pack(side='right',padx=(8,0))
@@ -763,13 +776,15 @@ class App:
 
     def outside_poll(self):
         if self.closing:return
-        if os.name=='nt':
+        if os.name=='nt' and self.expanded and not self.modal:
             down=bool((ctypes.windll.user32.GetAsyncKeyState(1)|ctypes.windll.user32.GetAsyncKeyState(2))&0x8000)
             if down and not self.last_click and self.expanded and not self.modal:
                 x,y=self.root.winfo_pointerxy(); left=self.dock.winfo_rootx(); top=self.dock.winfo_rooty()
                 if not(left<=x<left+self.dock.winfo_width() and top<=y<top+self.dock.winfo_height()): self.collapse()
             self.last_click=down
-        self.root.after(35,self.outside_poll)
+        else:
+            self.last_click=False
+        self.root.after(35 if self.expanded else 100,self.outside_poll)
 
     def wheel(self,e):
         if self.expanded:self.canvas.yview_scroll(-1 if getattr(e,'num',0)==4 or getattr(e,'delta',0)>0 else 1,'units')
@@ -794,11 +809,17 @@ class App:
                 contacts=[c for c in contacts if c.get('source') not in ('microsoft','demo')]+previous
                 demo=False
                 warnings.append('Local Outlook snapshot unavailable; keeping loaded contacts.')
-        if profile!=self.profile:
+        profile_changed=profile!=self.profile
+        if profile_changed:
             self.group='All Contacts'; self.last_success=None
+        changed=profile_changed or contacts!=self.raw_contacts or demo!=self.demo
         self.profile=profile; self.prefs.select(profile,old_profile); self.raw_contacts=contacts; self.demo=demo
         self.source_detail='; '.join(warnings)
-        self.apply_preferences(); self.render_tabs()
+        if changed or not self.tabs_inner.winfo_children():
+            self.apply_preferences()
+            if profile_changed or not self.tabs_inner.winfo_children(): self.render_tabs()
+        else:
+            self.update_info()
 
     def update_info(self):
         labels={'microsoft':'Outlook','phone':'Phone','google':'Google','demo':'Demo'}
