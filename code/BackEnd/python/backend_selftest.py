@@ -120,4 +120,62 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(alias_folder('CON','abc'),'_CON');self.assertEqual(alias_folder('../a:b','abc'),'.._a_b')
             self.assertLessEqual(len(alias_folder('😀'*120,'abcdef123').encode('utf-16-le')),160)
 
+    def test_offline_config_recovery(self):
+        import app_paths
+        cfg={'tenant_id':'12345678-1234-1234-1234-123456789abc','client_id':'12345678-1234-1234-1234-123456789abc','expected_email':'test@example.invalid','user_alias':'Test User','refresh_seconds':120}
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory); config=base/'microsoft_sync.json'; contacts=base/'@Contacts'
+            with patch.multiple(app_paths,PROJECT_ROOT=base,CONFIG_FILE=config,FAVORITES_DIR=base/'local'), patch.object(contact_storage,'CONTACTS_DIR',contacts), patch.object(contact_sources,'CONTACTS_DIR',contacts):
+                config.write_text('{invalid')
+                self.assertEqual(app_paths.runtime_config()[0],{})
+                config.write_text(json.dumps(cfg),encoding='utf-8-sig')
+                self.assertEqual(app_paths.runtime_config(),(cfg,''))
+                path=contact_storage.save_microsoft(cfg['tenant_id'],'profile',cfg['expected_email'],[{'id':'m1','displayName':'Cached Test'}],[],cfg['user_alias'])
+                snapshot=path.read_bytes()
+                config.write_text('{invalid')
+                recovered,error=app_paths.runtime_config()
+                self.assertIn('offline contacts only',error)
+                self.assertEqual(contact_sources.load_sources(recovered)[0][0]['name'],'Cached Test')
+                self.assertEqual(path.read_bytes(),snapshot)
+                bad_client=dict(cfg,client_id='invalid')
+                config.write_text(json.dumps(bad_client))
+                offline,error=app_paths.runtime_config()
+                self.assertIn('Invalid client_id',error)
+                self.assertEqual(contact_sources.load_sources(offline)[4]['microsoft'],1)
+                cfg['expected_email']='different@example.invalid'
+                config.write_text(json.dumps(cfg))
+                self.assertEqual(app_paths.runtime_config(),(cfg,''))
+                self.assertEqual(contact_sources.load_sources(cfg)[4]['microsoft'],0)
+                config.write_text('{invalid')
+                self.assertEqual(app_paths.runtime_config()[0]['expected_email'],cfg['expected_email'])
+
+    def test_alias_separator_repair(self):
+        import app_paths
+        cfg={'tenant_id':'12345678-1234-1234-1234-123456789abc','client_id':'12345678-1234-1234-1234-123456789abc','expected_email':'test@example.invalid','user_alias':'Test - José \"Office\"','refresh_seconds':120}
+        valid=json.dumps(cfg,ensure_ascii=False,indent=2)
+        broken=valid.replace(',\n  "refresh_seconds"','\n  "refresh_seconds"')
+        self.assertEqual(app_paths.parse_config(valid),(cfg,''))
+        decoded,notice=app_paths.parse_config(broken)
+        self.assertEqual(decoded,cfg)
+        self.assertIn('Missing comma',notice)
+        for malformed in (broken.replace(',\n  "client_id"','\n  "client_id"'),
+                          valid.replace('120','"wrong"'),
+                          valid.replace('"refresh_seconds": 120','"user_alias": "Other", "refresh_seconds": 120')):
+            with self.assertRaises(ValueError): app_paths.parse_config(malformed)
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory); config=base/'microsoft_sync.json'; contacts=base/'@Contacts'
+            with patch.multiple(app_paths,PROJECT_ROOT=base,CONFIG_FILE=config,FAVORITES_DIR=base/'local'), patch.object(contact_storage,'CONTACTS_DIR',contacts), patch.object(contact_sources,'CONTACTS_DIR',contacts):
+                config.write_text(broken,encoding='utf-8')
+                contact_storage.save_microsoft(cfg['tenant_id'],'profile',cfg['expected_email'],[{'id':'m1','displayName':'Cached Test'}],[],cfg['user_alias'])
+                recovered,error=app_paths.runtime_config()
+                self.assertEqual(error,'')
+                self.assertEqual(recovered['user_alias'],cfg['user_alias'])
+                self.assertTrue(contact_sources.configured(recovered))
+                self.assertEqual(contact_sources.load_sources(recovered)[4]['microsoft'],1)
+                self.assertEqual(config.read_text(),broken)
+                config.write_text('{invalid')
+                recovered,error=app_paths.runtime_config()
+                self.assertIn('offline contacts only',error)
+                self.assertEqual(contact_sources.load_sources(recovered)[4]['microsoft'],1)
+
 if __name__ == '__main__': unittest.main(verbosity=2)

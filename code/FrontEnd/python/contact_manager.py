@@ -1,13 +1,14 @@
 """Single-window Contacts Manager and persistent, collapsible Speed Dial."""
 import csv, ctypes, os, queue, re, threading, tkinter as tk, webbrowser
-from tkinter import ttk, messagebox, filedialog, simpledialog
+from tkinter import ttk, filedialog
 from graph_client import Graph
 from teams_call import call_url
-from app_paths import CONTACTS_DIR, load_config
+from app_paths import CONTACTS_DIR, runtime_config
 from contact_sources import configured, load_sources, last_sync
 from contact_preferences import Preferences
 from icon_data import ICON_PNG
 
+ROW_HOVER='#293b31'; ALT_HOVER='#24352c'
 BG='#0d100f'; PANEL='#171c19'; ROW='#1f2522'; ALT='#151917'; GREEN='#173d32'; ACCENT='#397759'; WHITE='#f5faf7'; MUTED='#c1d0c8'; RED='#ff817d'; FONT='Segoe UI'
 
 
@@ -42,6 +43,11 @@ def format_phone(value):
     return result + (f' ext. {extension.group(1)}' if extension else '')
 
 
+def aligned_phone(value):
+    text=format_phone(value)
+    # Figure spaces reserve the same digit-width positions as the country code.
+    return "\u2007\u2007 "+text if text.startswith("(") else text
+
 def matches(c, text):
     q=text.strip().casefold()
     if not q:
@@ -62,19 +68,22 @@ class App:
 
     def __init__(self, root):
         self.root=root; self.contacts=[]; self.raw_contacts=[]; self.demo=True; self.graph=None; self.busy=False; self.profile='demo'; self.messages=queue.Queue(); self.expanded=False; self.dock_hidden=False; self.restore_dock_only=False; self.main_hidden=False; self.modal=0; self.group='All Contacts'; self.sync_detail=''; self.toast_job=None; self.last_click=False; self.closing=False; self.hover_action_row=None
+        self.sort_key="name"; self.sort_reverse=False; self.hover_overlay=None; self.hover_row=None; self.hover_original_tags=(); self.hover_leave_job=None
         self.prefs=Preferences(); self.prefs.select('demo')
-        try: self.cfg=load_config()
-        except (OSError,ValueError,TypeError): self.cfg={}
+        self.cfg,self.config_error=runtime_config()
+        self.source_detail=''; self.last_success=None
         self.alias=self.cfg.get('user_alias','').strip() or 'Randall'
 
-        root.title('Contacts Manager'); root.geometry('1080x690'); root.minsize(860,520); root.configure(bg=BG); root.protocol('WM_DELETE_WINDOW',self.close_main)
+        root.title('Contacts Manager'); root.geometry('1080x690'); root.minsize(620,390); root.configure(bg=BG); root.protocol('WM_DELETE_WINDOW',self.close_main)
         self.icon=tk.PhotoImage(data=ICON_PNG); root.iconphoto(True,self.icon)
         self.style=ttk.Style(root); self.style.theme_use('clam'); self.images=[]; self.setup_style()
 
         header=tk.Frame(root,bg=GREEN,padx=22,pady=14); header.pack(fill='x')
         self.title=tk.Label(header,text=f'{self.alias} | Contacts',font=(FONT,20,'bold'),fg=WHITE,bg=GREEN,anchor='w',justify='left')
         self.title.pack(side='left',fill='x',expand=True)
-        header.bind('<Configure>',lambda e:self.title.configure(wraplength=max(220,e.width-220)))
+        self.title.configure(cursor='hand2'); self.title.bind('<Button-1>',lambda e:self.go_all())
+        # Fixed wrapping avoids changing geometry repeatedly during border drags.
+        self.title.configure(wraplength=400)
         self.more=tk.Menubutton(header,text='More Options ▾',font=(FONT,10,'bold'),bg=GREEN,fg=WHITE,activebackground=ACCENT,activeforeground=WHITE,relief='flat',cursor='hand2',bd=0,highlightthickness=0)
         self.more.pack(side='right')
         m=self.menu(self.more); self.more.configure(menu=m)
@@ -84,40 +93,51 @@ class App:
 
         searchbar=tk.Frame(root,bg=BG,padx=22); searchbar.pack(fill='x',pady=(12,8))
         self.query=tk.StringVar(); self.query.trace_add('write',lambda *_:self.render())
-        self.entry=ttk.Entry(searchbar,textvariable=self.query,font=(FONT,13,'bold'),style='Rounded.TEntry')
-        self.entry.pack(side='left',fill='x',expand=True,padx=(0,10))
+        search_field=tk.Frame(searchbar,bg=BG); search_field.pack(side='left',fill='x',expand=True,padx=(0,10))
+        self.entry=ttk.Entry(search_field,textvariable=self.query,font=(FONT,13,'bold'),style='Search.TEntry')
+        self.entry.pack(fill='x')
+        self.clear_search=self.search_clear_button(search_field,self.entry,self.query)
         self.placeholder(self.entry,self.query)
-        self.refresh_button=self.icon_button(searchbar,self.REFRESH,self.refresh,bg=PANEL,hover='#29352f',size=15,width=3)
+        # Transparent, antialiased refresh icon; no button tile or outline.
+        self.refresh_image=tk.PhotoImage(data='iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAADiElEQVR4nLVWz2skRRR+r6p7nEnMQRYCe/DoSSRhl4VEYZFFkAX36MmDgrcc1j9h/wnBo0dhc/VsRGHXXWQTnJXcc5mbMOnu6q569erzMN3OTGYmmQn4oGDe1HvfV6/6/SiiWwqAjIio9PW3AKBIKH31e7vHq/zMBgQMwADIWjIDIGO2w6AxxKRk2HxUoNhlZlxHeiPRCU6y62yKxp0lJEQk1CKftn52me21QAAMMyciigBMCGGfrN1PpJZocj1B6aXh9BeB9iwzeegeEf1KRJtF2J3wxcXFICAeNVGGjQZcFScNKu/+Kb2LAFAGd7xxhAAsM+u4Gh9s9bd/yMjuqwWJCpXeRebp4Zk5y/L8PRFJiUAA9tr/dRn2QtgdWSH1o77JfzbGDrx4spklESmssTsxaWSiLoLULmbDyDnTmOTzrd7Wbx3WjddYhepBiOJq8SEmRS3Nn4XUn10G94mPIQKAQBGR5q6300pff9PiLdxgNkPGRITRaLTNbH80xgwsZwTV7zSLxzv87oiIaBzcQ2vNB0H8OVFOlNL7eWbuSFI2hr9SpeF2r/8TgLyNfGV0GRHRZaiOAMCFOvoor4qi2G3389vU1kqftrDzKrhzUU0xKcZN+bgj6+yeA7YtfjuzsnYZAPYZnhkX/dfj4D5eSvq8/XYl/L1GQ1IkVMENW7BNutEEx7vvAcDHIC6EQwDccRgioi+7bA3p3jsmZzNRX7YZtjYhTb/Z/UQUezbPQHqfmdFxzIExz+nYgKiTrlROzSQhAVAza7DJ6dcW5v+I+UoQ8wowl8a36/ZXfK9gTgiPu+vrmTc+CdJEPWyTYHUtLUpqfQ4TgXwSUM+8meOYnmS9slglnc24KR/HpBDVVAV3vrJ+1yn8m8iKotj1UV65UEcAuAzV0Sz2sgjNaDTadtK8jUmhAGKMT0uUd1szninybvIzEVGJ8m6M8akCiEnhpHk7Go2222awstusat6vG2meLJtxAGwjzZNamtcTWx9CFFeF6sEsZidrjadGGurnfWqk/puI/qBpIhkiOujngw87m5S0bpJ8sZMPfrlxPF2NdFyND0TjaTeOdGHeA9ruAYBoPB1X44Nlka1N2j0xQpRhLX6BsBaPEGUYEI9eXFwMbiK7trgxfUQRlj6irJLqWa/XO5u1637fSrDGM5GI6AQn2Trzcu321YIxLfbfRERg5ts0+/9f/gWxhoE3GxIuZAAAAABJRU5ErkJggg==')
+        self.refresh_button=ttk.Button(searchbar,image=self.refresh_image,command=self.refresh,style=self.flat_style(BG,BG,15,None,9,7),cursor='hand2')
         self.refresh_button.pack(side='right')
 
         self.info=tk.Label(root,bg=BG,fg=MUTED,font=(FONT,10,'bold'),anchor='w',padx=23); self.info.pack(fill='x',pady=(0,4))
-        self.status=tk.StringVar(); tk.Label(root,textvariable=self.status,bg=BG,fg=MUTED,font=(FONT,10,'bold'),anchor='w',padx=23).pack(fill='x',pady=(0,10))
+        self.status=tk.StringVar(); self.status_label=tk.Label(root,textvariable=self.status,bg=BG,fg=MUTED,font=(FONT,10,'bold'),anchor='w',justify='left',padx=23); self.status_label.pack(fill='x',pady=(0,10)); self.status_label.configure(wraplength=560)
 
-        tabs=tk.Frame(root,bg=BG,padx=22); tabs.pack(fill='x',pady=(0,10))
-        self.tabs_canvas=tk.Canvas(tabs,bg=BG,height=40,highlightthickness=0); self.tabs_canvas.pack(fill='x',expand=True)
-        self.tabs_scroll=ttk.Scrollbar(tabs,orient='horizontal',command=self.tabs_canvas.xview)
+        tabs=tk.Frame(root,bg=BG,padx=22); tabs.pack(fill='x',pady=(0,8))
+        self.call_button=self.btn(tabs,'☎  Call Selected',self.selected_call,True); self.call_button.pack(side='right',anchor='n',padx=(12,0))
+        tabs_left=tk.Frame(tabs,bg=BG); tabs_left.pack(side='left',fill='both',expand=True)
+        self.tabs_canvas=tk.Canvas(tabs_left,bg=BG,height=44,highlightthickness=0); self.tabs_canvas.pack(fill='x',expand=True)
+        self.tabs_scroll=ttk.Scrollbar(tabs_left,orient='horizontal',style='Dark.Horizontal.TScrollbar',takefocus=False,command=self.tabs_canvas.xview)
         self.tabs_canvas.configure(xscrollcommand=self.tabs_scroll.set)
         self.tabs_inner=tk.Frame(self.tabs_canvas,bg=BG)
         self.tabs_id=self.tabs_canvas.create_window((0,0),window=self.tabs_inner,anchor='nw')
         self.tabs_inner.bind('<Configure>',lambda e:self.tab_scroll())
         self.tabs_canvas.bind('<Configure>',lambda e:self.tab_scroll())
 
-        content=tk.Frame(root,bg=BG,padx=22); content.pack(fill='both',expand=True,pady=(0,12))
+        self.notice=tk.Label(root,text='',bg=BG,fg=MUTED,font=(FONT,10,'bold'),anchor='w',padx=23); self.notice.pack(side='bottom',fill='x')
+        content=tk.Frame(root,bg=BG,padx=22); content.pack(fill='both',expand=True,pady=(0,5))
         self.tree=ttk.Treeview(content,columns=('name','company','phone','action'),show='headings',selectmode='browse',style='Contacts.Treeview')
-        for key,label,width in [('name','Name',340),('company','Company',270),('phone','Phone',250),('action','',86)]:
-            self.tree.heading(key,text=label)
-            self.tree.column(key,width=width,minwidth=80 if key!='action' else 70,stretch=key!='action',anchor='center' if key=='action' else 'w')
+        for key,label,width,minimum in [('name','Name',340,190),('company','Company',270,130),('phone','Phone',250,190),('action','',52,52)]:
+            self.tree.heading(key,text=label,command=(lambda k=key:self.sort_by(k)) if key!='action' else '')
+            self.tree.column(key,width=width,minwidth=minimum,stretch=key!='action',anchor='center' if key=='action' else 'w')
         self.tree.tag_configure('even',background=ROW,foreground=WHITE)
         self.tree.tag_configure('odd',background=ALT,foreground=WHITE)
-        self.tree.pack(side='left',fill='both',expand=True)
-        scroll=ttk.Scrollbar(content,command=self.tree.yview); scroll.pack(side='right',fill='y'); self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.tag_configure('hover-even',background=ROW_HOVER,foreground=WHITE)
+        self.tree.tag_configure('hover-odd',background=ALT_HOVER,foreground=WHITE)
+        self.vscroll=ttk.Scrollbar(content,orient='vertical',style='Dark.Vertical.TScrollbar',takefocus=False,command=self.tree.yview); self.vscroll.pack(side='right',fill='y')
+        self.hscroll=ttk.Scrollbar(content,orient='horizontal',style='Dark.Horizontal.TScrollbar',takefocus=False,command=self.tree.xview); self.hscroll.pack(side='bottom',fill='x')
+        self.tree.pack(side='left',fill='both',expand=True); self.tree.configure(yscrollcommand=lambda a,b:self.update_scrollbar(self.vscroll,a,b),xscrollcommand=lambda a,b:self.update_scrollbar(self.hscroll,a,b))
         self.tree.bind('<ButtonRelease-1>',self.tree_click); self.tree.bind('<Double-1>',self.tree_double); self.tree.bind('<Button-3>',self.context); self.tree.bind('<Return>',lambda e:self.selected_call())
         self.tree.bind('<Motion>',self.tree_motion,add='+'); self.tree.bind('<Leave>',self.tree_leave,add='+')
-        root.bind('<Configure>',self.resize_columns,add='+')
-
-        foot=tk.Frame(root,bg=BG,padx=22); foot.pack(fill='x',pady=(0,12))
-        self.call_button=self.btn(foot,'Call Selected',self.selected_call,True); self.call_button.pack(side='left')
-        self.notice=tk.Label(foot,text='',bg=BG,fg=MUTED,font=(FONT,10,'bold'),anchor='w'); self.notice.pack(side='left',fill='x',expand=True,padx=(14,0))
+        self.tree.bind('<Configure>',lambda e:self.clear_hover(),add='+')
+        self.tree.bind('<MouseWheel>',lambda e:self.clear_hover(),add='+'); self.tree.bind('<Button-4>',lambda e:self.clear_hover(),add='+'); self.tree.bind('<Button-5>',lambda e:self.clear_hover(),add='+')
+        self.tree.bind('<<TreeviewSelect>>',lambda e:self.clear_hover(),add='+')
+        self.hover_overlay=tk.Label(self.tree,text=self.MINUS,fg=RED,bg=ROW,font=(FONT,14,'bold'),cursor='hand2',bd=0,highlightthickness=0)
+        self.hover_overlay.bind('<ButtonRelease-1>',self.hover_click); self.hover_overlay.bind('<Leave>',self.tree_leave); self.hover_overlay.bind('<MouseWheel>',self.overlay_wheel); self.hover_overlay.bind('<Button-4>',self.overlay_wheel); self.hover_overlay.bind('<Button-5>',self.overlay_wheel)
+        self.update_headings()
 
         self.dock=tk.Toplevel(root); self.dock.withdraw(); self.dock.overrideredirect(True); self.dock.attributes('-topmost',True); self.dock.configure(bg=GREEN)
         self.dock_body=tk.Frame(self.dock,bg=GREEN,padx=0,pady=0); self.dock_body.pack(fill='both',expand=True)
@@ -131,11 +151,14 @@ class App:
         self.dock_title_button=self.flat_button(self.dock_panel,'Speed Dial  ▾',self.collapse,bg=GREEN,hover=ACCENT,size=12,padx=0,pady=4,anchor='w')
         self.dock_title_button.pack(fill='x',pady=(0,6))
         self.dock_query=tk.StringVar(); self.dock_query.trace_add('write',lambda *_:self.render_dock())
-        self.dock_entry=ttk.Entry(self.dock_panel,textvariable=self.dock_query,font=(FONT,11,'bold'),style='Rounded.TEntry')
-        self.dock_entry.pack(fill='x',pady=(0,8)); self.placeholder(self.dock_entry,self.dock_query)
+        dock_search=tk.Frame(self.dock_panel,bg=PANEL,bd=0,highlightthickness=0); dock_search.pack(fill='x',pady=(0,8))
+        self.dock_entry=tk.Entry(dock_search,textvariable=self.dock_query,font=(FONT,11,'bold'),bg=PANEL,fg=WHITE,insertbackground=WHITE,relief='flat',bd=0,highlightthickness=0,selectbackground=ACCENT,selectforeground=WHITE)
+        self.dock_entry.pack(fill='x',padx=(8,34),ipady=8)
+        self.dock_clear_search=self.search_clear_button(dock_search,self.dock_entry,self.dock_query)
+        self.placeholder(self.dock_entry,self.dock_query)
         panel=tk.Frame(self.dock_panel,bg=GREEN); panel.pack(fill='both',expand=True)
         self.canvas=tk.Canvas(panel,bg=GREEN,highlightthickness=0,height=255,width=330); self.canvas.pack(side='left',fill='both',expand=True)
-        scroll=ttk.Scrollbar(panel,command=self.canvas.yview); scroll.pack(side='right',fill='y'); self.canvas.configure(yscrollcommand=scroll.set)
+        self.dock_scroll=ttk.Scrollbar(panel,orient='vertical',style='Dark.Vertical.TScrollbar',takefocus=False,command=self.canvas.yview); self.dock_scroll.pack(side='right',fill='y'); self.canvas.configure(yscrollcommand=self.dock_scroll.set)
         self.inner=tk.Frame(self.canvas,bg=GREEN)
         self.inner_id=self.canvas.create_window((0,0),window=self.inner,anchor='nw')
         self.inner.bind('<Configure>',lambda _:self.canvas.configure(scrollregion=self.canvas.bbox('all')))
@@ -157,11 +180,37 @@ class App:
             if not var.get(): var.set(self.HINT)
         entry.bind('<FocusIn>',enter,add='+'); entry.bind('<FocusOut>',leave,add='+')
 
+    def search_clear_button(self,parent,entry,var):
+        # Reserve the trailing icon space even when empty; never cover typed text.
+        def clear():
+            entry.focus_set()
+            var.set('')
+            entry.icursor(0)
+        # A genuine RGBA image, not a font glyph or themed button surface.
+        # The search field and button share the same background in all states.
+        if not hasattr(self, 'clear_icons'):
+            self.clear_icons = [tk.PhotoImage(data=i) for i in ['iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAB2ElEQVR4nO2Uv27UQBDGZ+0DCUWCA94EifchSOFxCF1E8gYpKagi0SF0uSbStZQozXHnkP3j2T/+Uth7bIx9ewddxFSWd/x9OzO/MdH/+JsAIACUAMpc7jnOSwAFgOJfzMTI2X6iUegGNy+N5U/G8XEU6psAmBARSTaHPoQLZn6VNY0tuWX9GV1oW5/Gs2gyn88fdeJHMU9Zs1wul0+3VbwxkGw+AIC0WvVNFovF41RcW1MDgGTzDcCTnIGIJWpbn3Y306kJEZEy6l33rgaA2vEMwPO0zdvaNGoinT6WbN4AgHatOHs3q6oqiu829Ihpz8QFAKF99t3NL/cWHzIxjt+74INi4yRrZ71r2NuLqqpe5MRHD4QQiOehCVcFCZAgEFEzKUvhm+b7dDpddbhir9sT/Ubx12agbYtaYrTthnzWVbBBeKdIlugoHaiy+ouy+mOLsDFje5ITL+6JRxQ9z1ZYPSMi0rY+G0J46w70xN82aKC6JUpRjK2LdMmIMNcnACa5X0VBRHRr9Tz+AvqcDyFsGw/tGUne6CYXRETK2tfs7I/a8dcKf3J+z4TrEx/8T8nmMF3SbFzj+iAmD32U9nu9Xk93Eu1XEoUyuWLsEjmT7UQMmDzMuAPmFKeiXXygXQAAAABJRU5ErkJggg==', 'iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAABXklEQVR4nO2UO07EQAyG7WVBQkg8b4LEfQAJjsPSrdi9BQXVSnQILTQcgJIO6HiIZfNRxAYzJJOEDolpHMWe/5txfkfkfzUsrXoJqIj0RERUdZ4TABZEBKstOp8AUANW5XqdxSxuAafAwIVSCNC3uAdMgO1GqF1XgDO+1shz4QCLFg9C3T2wmrtxBBzbpqcKyFIi/mrxElhuAqhfERjZxucIsdxhIj4FNmKbc23KQQbAbka83Uc3iLfLIbPQ73eLV53FayBHwNwgM6CgdM5mk3htQlUJ+RsphwkRKaQc0FtVfaS0K51Ob6dyK/oHjS16szi2mk8LtxX3IUqteA6c2PNLdFdrSHBQKj4F1iw3TtzlkPoZSMT3M1b01qUWHgL9rJsC4Dr0+5vPqbawr/ywBcAOcAdcUOHzBDIEHih/ekqHYVsJwB+bYr+B9Vai6U1cqKHWIb+a5Fbeblv3N9cHG1KjMDgV1IsAAAAASUVORK5CYII=']]
+        button=tk.Button(parent,image=self.clear_icons[0],command=clear,bg=PANEL,
+                         activebackground=PANEL,fg=WHITE,activeforeground=WHITE,
+                         bd=0,highlightthickness=0,relief='flat',overrelief='flat',
+                         padx=0,pady=0,cursor='hand2',takefocus=False)
+        button.bind('<Enter>',lambda _:button.configure(image=self.clear_icons[1]))
+        button.bind('<Leave>',lambda _:button.configure(image=self.clear_icons[0]))
+        def update(*_):
+            if self.search_text(var):
+                button.place(relx=1,rely=.5,x=-5,anchor='e',width=28,height=28)
+                button.lift()
+            else:
+                button.place_forget()
+        var.trace_add('write',update)
+        update()
+        return button
+
     def search_text(self,var):
         return '' if var.get()==self.HINT else var.get()
 
-    def rounded(self,color,outline=None):
-        img=tk.PhotoImage(width=25,height=25); img.put(BG,to=(0,0,25,25))
+    def rounded(self,color,outline=None,background=BG):
+        img=tk.PhotoImage(width=25,height=25); img.put(background,to=(0,0,25,25))
         for y in range(25):
             for x in range(25):
                 dx=max(0,6-x,x-18); dy=max(0,6-y,y-18)
@@ -171,6 +220,7 @@ class App:
 
     def setup_style(self):
         s=self.style
+        self.flat_styles={}
         for name,base,hover in [('Rounded',PANEL,'#34413a'),('Primary',GREEN,ACCENT)]:
             normal=self.rounded(base); active=self.rounded(hover)
             s.element_create(name+'.surface','image',normal,('active',active),('pressed',active),('focus',active),border=7,sticky='nsew')
@@ -181,23 +231,69 @@ class App:
         s.element_create('Rounded.field','image',normal,('focus',focus),border=7,sticky='nsew')
         s.layout('Rounded.TEntry',[('Rounded.field',{'sticky':'nsew','children':[('Entry.padding',{'sticky':'nsew','children':[('Entry.textarea',{'sticky':'nsew'})]})]})])
         s.configure('Rounded.TEntry',foreground=WHITE,fieldbackground=PANEL,insertcolor=WHITE,background=BG,padding=(12,9),selectbackground=ACCENT,selectforeground=WHITE)
+        s.element_create('Search.field','image',normal,border=7,sticky='nsew')
+        s.layout('Search.TEntry',[('Search.field',{'sticky':'nsew','children':[('Entry.padding',{'sticky':'nsew','children':[('Entry.textarea',{'sticky':'nsew'})]})]})])
+        s.configure('Search.TEntry',foreground=WHITE,fieldbackground=PANEL,insertcolor=WHITE,background=BG,padding=(12,9,40,9),selectbackground=ACCENT,selectforeground=WHITE)
         s.configure('Contacts.Treeview',background=BG,fieldbackground=BG,foreground=WHITE,rowheight=39,font=(FONT,11,'bold'),borderwidth=0,bordercolor=BG,lightcolor=BG,darkcolor=BG)
         s.configure('Contacts.Treeview.Heading',background=GREEN,foreground=WHITE,font=(FONT,10,'bold'),relief='flat')
         s.map('Contacts.Treeview',background=[('selected',ACCENT)],foreground=[('selected',WHITE)])
         s.map('Contacts.Treeview.Heading',background=[('active',ACCENT)])
-        s.configure('TScrollbar',background='#3d5248',troughcolor=BG,arrowcolor=WHITE,bordercolor=BG,lightcolor=BG,darkcolor=BG)
+        self.setup_scrollbars()
+
+    def setup_scrollbars(self):
+        # Image-based ttk elements keep the same colors in every native state.
+        # Tk still computes the thumb size/position and handles actual dragging.
+        for orient in ('Vertical','Horizontal'):
+            prefix='Dark.'+orient+'.Scrollbar'
+            style='Dark.'+orient+'.TScrollbar'
+            vertical=orient=='Vertical'
+            def image(color,thumb=False):
+                w,h=(14,24) if vertical else (24,14)
+                img=tk.PhotoImage(width=w,height=h)
+                img.put(PANEL,to=(0,0,w,h))
+                if thumb:
+                    # A visible inset grip, with a minimum length of 24px.
+                    if vertical: img.put(color,to=(3,2,w-3,h-2))
+                    else: img.put(color,to=(2,3,w-2,h-3))
+                self.images.append(img)
+                return img
+            track=image(PANEL)
+            normal=image('#53695d',True)
+            active=image('#698576',True)
+            pressed=image('#83a18f',True)
+            disabled=image('#34433b',True)
+            self.style.element_create(prefix+'.trough','image',track,border=3,sticky='nsew')
+            self.style.element_create(prefix+'.thumb','image',normal,('disabled',disabled),('pressed',pressed),('active',active),border=4,sticky='nsew')
+            self.style.layout(style,[(prefix+'.trough',{'sticky':'ns' if vertical else 'we','children':[(prefix+'.thumb',{'sticky':'nswe'})]})])
+
+    def update_scrollbar(self,bar,first,last):
+        # Avoid clearing hover/reconfiguring widgets for redundant scroll events.
+        old=bar.get()
+        new=(float(first),float(last))
+        bar.set(first,last)
+        bar.state(['disabled'] if new[0]<=0 and new[1]>=1 else ['!disabled'])
+        if old!=new and (self.hover_row is not None or self.hover_action_row is not None):
+            self.clear_hover()
 
     def btn(self,parent,text,command,primary=False):
         return ttk.Button(parent,text=text,command=command,style='Primary.TButton' if primary else 'Rounded.TButton',cursor='hand2')
 
     def flat_button(self,parent,text,command,bg=None,hover=None,size=11,width=None,padx=8,pady=4,anchor='center',fg=WHITE):
+        style=self.flat_style(bg,hover,size,width,padx,pady,anchor,fg)
+        return ttk.Button(parent,text=text,command=command,style=style,cursor='hand2')
+
+    def flat_style(self,bg=None,hover=None,size=11,width=None,padx=8,pady=4,anchor='center',fg=WHITE):
         bg=bg or PANEL; hover=hover or ACCENT
-        b=tk.Button(parent,text=text,command=command,bg=bg,fg=fg,activebackground=hover,activeforeground=WHITE,relief='flat',bd=0,highlightthickness=0,font=(FONT,size,'bold'),cursor='hand2',padx=padx,pady=pady,anchor=anchor,compound='center')
-        if width is not None:
-            b.configure(width=width)
-        b.bind('<Enter>',lambda _ : b.configure(bg=hover))
-        b.bind('<Leave>',lambda _ : b.configure(bg=bg))
-        return b
+        key=(bg,hover,size,padx,pady,anchor,fg,width)
+        if key not in self.flat_styles:
+            name='Flat'+str(len(self.flat_styles)); style=name+'.TButton'
+            normal=self.rounded(bg,background=bg); active=self.rounded(hover,background=bg)
+            self.style.element_create(name+'.surface','image',normal,('pressed',active),('active',active),border=7,sticky='nsew')
+            self.style.layout(style,[(name+'.surface',{'sticky':'nsew','children':[('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})])
+            self.style.configure(style,foreground=fg,font=(FONT,size,'bold'),padding=(padx,pady),anchor=anchor,background=bg,width=width or 0)
+            self.style.map(style,foreground=[('disabled',MUTED)])
+            self.flat_styles[key]=style
+        return self.flat_styles[key]
 
     def icon_button(self,parent,text,command,bg=None,hover=None,size=13,width=2):
         return self.flat_button(parent,text,command,bg=bg or PANEL,hover=hover or ACCENT,size=size,width=width,padx=6,pady=6)
@@ -210,29 +306,48 @@ class App:
 
     def tab_scroll(self):
         self.tabs_canvas.configure(scrollregion=self.tabs_canvas.bbox('all'))
-        if self.tabs_inner.winfo_reqwidth()>self.tabs_canvas.winfo_width(): self.tabs_scroll.pack(fill='x')
-        else: self.tabs_scroll.pack_forget()
+        needed=self.tabs_inner.winfo_reqwidth()>self.tabs_canvas.winfo_width()
+        if needed and not self.tabs_scroll.winfo_manager(): self.tabs_scroll.pack(fill='x')
+        elif not needed and self.tabs_scroll.winfo_manager(): self.tabs_scroll.pack_forget()
 
     def render_tabs(self):
         for w in self.tabs_inner.winfo_children(): w.destroy()
         for group in ['All Contacts',*self.prefs.groups]:
-            self.btn(self.tabs_inner,group,lambda g=group:self.select_group(g),group==self.group).pack(side='left',padx=(0,6))
-        self.btn(self.tabs_inner,self.PLUS,self.new_group).pack(side='left')
+            button=self.btn(self.tabs_inner,group,lambda g=group:self.select_group(g),group==self.group); button.pack(side='left',padx=(0,6))
+            if group!='All Contacts': button.bind('<Button-3>',lambda e,g=group:self.group_menu(e,g))
+        self.flat_button(self.tabs_inner,self.PLUS,self.new_group,bg=BG,hover=ACCENT,size=23,padx=10,pady=1).pack(side='left')
         self.tab_scroll()
 
     def select_group(self,group):
         self.group=group; self.hover_action_row=None; self.render_tabs(); self.render()
 
     def new_group(self):
-        name=simpledialog.askstring('New group','Group name:',parent=self.root)
+        name=self.prompt('New group','Enter a name for your new group:')
         if name is None or not name.strip(): return
         if self.safe(lambda:self.prefs.add_group(name)) is True: self.select_group(name.strip())
         else: self.toast('Duplicate Found')
 
+    def go_all(self):
+        self.query.set(self.HINT); self.select_group('All Contacts')
+
+    def group_menu(self,e,group):
+        menu=self.menu(self.root)
+        menu.add_command(label='Clear Favorites' if group=='Favorites' else 'Delete Group',foreground=RED,command=lambda:self.delete_group(group))
+        try: menu.tk_popup(e.x_root,e.y_root)
+        finally: menu.grab_release()
+
+    def delete_group(self,group):
+        if group not in self.prefs.groups: return
+        text=('Clear all Speed Dial favorites?' if group=='Favorites' else f'Are you sure you want to delete the group "{group}"?')+'\n\nYour contacts will not be deleted.'
+        if not self.confirm('Remove group',text): return
+        if not self.safe(lambda:(self.prefs.change(lambda: self.prefs.groups['Favorites'].clear() if group=='Favorites' else self.prefs.groups.pop(group)),True)[1]): return
+        if self.group==group and group!='Favorites': self.group='All Contacts'
+        self.render_tabs(); self.render(); self.render_dock(); self.toast('Favorites cleared' if group=='Favorites' else 'Group deleted')
+
     def safe(self,fn):
         try: return fn()
         except (OSError,ValueError,KeyError) as e:
-            messagebox.showerror('Contacts Manager',str(e),parent=self.root); return None
+            self.alert('Contacts Manager',str(e),parent=self.root); return None
 
     def toast(self,text):
         if self.toast_job: self.root.after_cancel(self.toast_job)
@@ -259,6 +374,7 @@ class App:
             return self.MINUS if hovered else self.STAR
         if mode == 'remove-group':
             return self.MINUS if hovered else self.PERSON
+        if hovered: return self.PERSON if mode=='add-group' else self.STAR
         return self.PLUS
 
     def name_prefix(self, cid):
@@ -276,28 +392,92 @@ class App:
             if ids is not None and c['id'] not in ids: continue
             if not matches(c,q): continue
             visible.append(c)
-        return visible
+        def sort_value(c):
+            if self.sort_key=='phone':
+                text=format_phone(c['phones'][0]) if c['phones'] else ''
+                if text.startswith('+1 '): text=text[3:]
+                return re.sub(r'\D','',text)
+            return c.get(self.sort_key,'').casefold()
+        present=[c for c in visible if sort_value(c)]
+        missing=[c for c in visible if not sort_value(c)]
+        return sorted(present,key=lambda c:(sort_value(c),c['name'].casefold()),reverse=self.sort_reverse)+missing
+
+    def update_headings(self):
+        for key,label in [('name','Name'),('company','Company'),('phone','Phone')]:
+            self.tree.heading(key,text=label+('  ▼' if self.sort_reverse else '  ▲') if key==self.sort_key else label)
+
+    def sort_by(self,key):
+        self.sort_reverse=not self.sort_reverse if self.sort_key==key else False
+        self.sort_key=key; self.update_headings(); self.render(); self.tree.yview_moveto(0)
 
     def render(self):
         if not hasattr(self,'tree'): return
-        old=self.tree.selection(); view=self.tree.yview(); self.tree.delete(*self.tree.get_children())
+        self.clear_hover(); old=self.tree.selection(); view=self.tree.yview(); self.tree.delete(*self.tree.get_children())
         for n,c in enumerate(self.visible_contacts()):
             action=self.current_action_text(c['id'], hovered=(c['id']==self.hover_action_row))
-            self.tree.insert('','end',iid=c['id'],values=(self.name_prefix(c['id'])+c['name'],c['company'],format_phone(c['phones'][0]) if c['phones'] else '', action),tags=('even' if n%2==0 else 'odd',))
+            self.tree.insert('','end',iid=c['id'],values=(self.name_prefix(c['id'])+c['name'],c['company'],aligned_phone(c['phones'][0]) if c['phones'] else '', action),tags=('even' if n%2==0 else 'odd',))
         if old and self.tree.exists(old[0]): self.tree.selection_set(old[0])
         if view: self.tree.yview_moveto(view[0])
-        self.resize_columns()
+
+    def clear_hover(self):
+        if self.hover_row is None and self.hover_action_row is None: return
+        row=self.hover_row
+        self.hover_row=None; self.hover_action_row=None
+        if row and self.tree.exists(row):
+            self.tree.item(row,tags=self.hover_original_tags)
+        self.hover_original_tags=()
+        if self.hover_overlay is not None: self.hover_overlay.place_forget()
 
     def tree_motion(self,e):
-        row = self.tree.identify_row(e.y) if self.tree.identify_column(e.x) == '#4' and self.tree.identify_region(e.x,e.y) == 'cell' else None
-        if row != self.hover_action_row:
-            self.hover_action_row = row
-            self.render()
+        self.update_tree_hover(e.x,e.y)
 
-    def tree_leave(self,_):
-        if self.hover_action_row is not None:
-            self.hover_action_row=None
-            self.render()
+    def update_tree_hover(self,x,y):
+        row=self.tree.identify_row(y) if self.tree.identify_region(x,y)=='cell' else ''
+        action=row if row and self.tree.identify_column(x)=='#4' else None
+        if row==self.hover_row and action==self.hover_action_row: return
+        # Only update the old and new rows; don't rebuild the list on motion.
+        if row!=self.hover_row:
+            self.clear_hover()
+            if row:
+                self.hover_row=row; self.hover_original_tags=self.tree.item(row,'tags')
+                tag='hover-even' if 'even' in self.hover_original_tags else 'hover-odd'
+                self.tree.item(row,tags=(tag,))
+        if not action:
+            self.hover_action_row=None; self.hover_overlay.place_forget(); return
+        bbox=self.tree.bbox(action,'action')
+        if not bbox: return
+        x,y,w,h=bbox
+        bg=ACCENT if action in self.tree.selection() else ROW_HOVER if 'even' in self.hover_original_tags else ALT_HOVER
+        mode=self.current_action_mode(action)
+        self.hover_action_row=action
+        self.hover_overlay.configure(bg=bg,fg=RED if mode.startswith('remove') else WHITE,text=self.current_action_text(action,hovered=True))
+        self.hover_overlay.place(x=x,y=y,width=w,height=h)
+
+    def tree_leave(self,e):
+        # Defer until Tk has finished crossing between tree and child overlay.
+        if self.hover_leave_job is None:
+            self.hover_leave_job=self.root.after_idle(self.check_tree_pointer)
+
+    def check_tree_pointer(self):
+        self.hover_leave_job=None
+        if self.closing: return
+        x,y=self.root.winfo_pointerxy()
+        widget=self.root.winfo_containing(x,y)
+        if widget==self.hover_overlay: return
+        if widget==self.tree:
+            self.update_tree_hover(x-self.tree.winfo_rootx(),y-self.tree.winfo_rooty())
+        else: self.clear_hover()
+
+    def overlay_wheel(self,e):
+        self.clear_hover()
+        direction=-1 if getattr(e,'num',0)==4 or getattr(e,'delta',0)>0 else 1
+        self.tree.yview_scroll(direction,'units')
+        return 'break'
+
+    def hover_click(self,e):
+        cid=self.hover_action_row; self.clear_hover()
+        c=next((c for c in self.contacts if c['id']==cid),None)
+        if c: self.perform_row_action(c)
 
     def perform_row_action(self, c):
         mode=self.current_action_mode(c['id'])
@@ -341,8 +521,9 @@ class App:
         elif result is True: self.render(); self.render_dock(); self.toast(f'Added to {group}')
 
     def remove_group(self,group,c):
-        if messagebox.askyesno('Remove from group',f'Are you sure you want to remove "{c["name"]}" from "{group}"?',parent=self.root):
-            self.safe(lambda:self.prefs.remove(group,c['id'])); self.render(); self.render_dock(); self.toast(f'Removed from {group}')
+        parent=self.dock if self.expanded and self.dock.winfo_ismapped() else self.root
+        if self.confirm('Remove from group',f'Are you sure you want to remove "{c["name"]}" from "{group}"?',parent=parent):
+            if self.safe(lambda:(self.prefs.remove(group,c['id']),True)[1]): self.render(); self.render_dock(); self.toast(f'Removed from {group}')
 
     def context(self,e):
         cid=self.tree.identify_row(e.y)
@@ -353,12 +534,80 @@ class App:
         m.add_cascade(label=f'{self.PERSON}  Group',menu=groups); m.add_command(label='✎  Edit Contact',command=lambda:self.edit(c)); removes=self.menu(m)
         memberships=[g for g,ids in self.prefs.groups.items() if cid in ids]
         for g in memberships: removes.add_command(label=g,command=lambda g=g:self.remove_group(g,c))
-        m.add_cascade(label=f'{self.MINUS}  Remove',menu=removes,state='normal' if memberships else 'disabled'); m.add_separator(); m.add_command(label='Delete User',foreground=RED,command=lambda:self.delete(c))
+        if not memberships: removes.add_command(label='Not in any groups',state='disabled')
+        m.add_cascade(label=f'{self.MINUS}  Remove',menu=removes,foreground=WHITE,activeforeground=RED,activebackground='#30352f'); m.add_separator(); m.add_command(label='Delete User',foreground=RED,command=lambda:self.delete(c))
         try: m.tk_popup(e.x_root,e.y_root)
         finally: m.grab_release()
 
+    def dialog_window(self,title,parent):
+        w=tk.Toplevel(parent); w.withdraw(); w.title(title); w.configure(bg=BG); w.transient(parent); w.resizable(False,False)
+        tk.Label(w,text=title,bg=GREEN,fg=WHITE,font=(FONT,15,'bold'),anchor='w',padx=18,pady=12).pack(fill='x')
+        return w
+
+    def run_dialog(self,w,parent,center=False,focus=None,near=None):
+        # Position near the pointer's current monitor; center edit forms in their owner.
+        w.update_idletasks(); width=w.winfo_reqwidth(); height=w.winfo_reqheight()
+        if center and parent.winfo_ismapped():
+            x=parent.winfo_rootx()+(parent.winfo_width()-width)//2; y=parent.winfo_rooty()+(parent.winfo_height()-height)//2
+        else:
+            px,py=near or self.root.winfo_pointerxy(); x=px-width+55; y=py-height+30
+        left,top,right,bottom=self.monitor_bounds(parent,x+width//2,y+height//2)
+        x=max(left,min(x,right-width)); y=max(top,min(y,bottom-height))
+        # Absolute positions on negative-coordinate monitors use signed offsets.
+        w.geometry(f'+{x}+{y}' if x>=0 and y>=0 else f'{x:+d}{y:+d}')
+        previous=self.root.grab_current(); self.modal+=1
+        try:
+            w.deiconify(); w.lift(); w.wait_visibility()
+            if os.name=='nt':
+                try:
+                    u=ctypes.windll.user32; from ctypes import wintypes
+                    u.GetAncestor.argtypes=[wintypes.HWND,wintypes.UINT]; u.GetAncestor.restype=wintypes.HWND
+                    u.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]
+                    u.SetWindowPos(u.GetAncestor(w.winfo_id(),2),None,x,y,0,0,0x0001|0x0004|0x0010)
+                except (OSError,AttributeError): pass
+            w.grab_set(); (focus or w).focus_force(); w.bind('<Escape>',lambda e:w.destroy()); w.wait_window()
+        finally:
+            self.modal-=1
+            if previous and previous.winfo_exists(): previous.grab_set()
+            if parent.winfo_exists() and parent.winfo_ismapped(): parent.focus_force()
+
+    def monitor_bounds(self,parent,x,y):
+        if os.name=='nt':
+            from ctypes import wintypes
+            class MonitorInfo(ctypes.Structure):
+                _fields_=[('cbSize',wintypes.DWORD),('rcMonitor',wintypes.RECT),('rcWork',wintypes.RECT),('dwFlags',wintypes.DWORD)]
+            try:
+                u=ctypes.windll.user32; u.MonitorFromPoint.argtypes=[wintypes.POINT,wintypes.DWORD]; u.MonitorFromPoint.restype=wintypes.HMONITOR
+                mi=MonitorInfo(); mi.cbSize=ctypes.sizeof(mi)
+                if u.GetMonitorInfoW(u.MonitorFromPoint(wintypes.POINT(x,y),2),ctypes.byref(mi)):
+                    r=mi.rcWork; return r.left,r.top,r.right,r.bottom
+            except (AttributeError,OSError): pass
+        return 0,0,parent.winfo_screenwidth(),parent.winfo_screenheight()-30
+
+    def confirm(self,title,text,parent=None,**_):
+        parent=parent or self.root; w=self.dialog_window(title,parent); result=[False]
+        tk.Label(w,text=text,wraplength=380,justify='left',anchor='w',fg=WHITE,bg=BG,font=(FONT,11,'bold'),padx=18,pady=18).pack(fill='x')
+        buttons=tk.Frame(w,bg=BG); buttons.pack(fill='x',padx=16,pady=(0,14))
+        def yes(): result[0]=True; w.destroy()
+        yes_button=self.flat_button(buttons,'Yes',yes,bg=BG,hover='#643c39',fg=RED,size=11); yes_button.pack(side='right',padx=(8,0))
+        no=self.btn(buttons,'No',w.destroy,True); no.pack(side='right'); self.run_dialog(w,parent,focus=no); return result[0]
+
+    def alert(self,title,text,parent=None,**_):
+        parent=parent or self.root; w=self.dialog_window(title,parent)
+        tk.Label(w,text=text,wraplength=400,justify='left',fg=WHITE,bg=BG,font=(FONT,11),padx=18,pady=18).pack(fill='x')
+        b=self.btn(w,'OK',w.destroy,True); b.pack(anchor='e',padx=16,pady=(0,14)); self.run_dialog(w,parent,focus=b)
+
+    def prompt(self,title,text,parent=None,initialvalue=''):
+        parent=parent or self.root; w=self.dialog_window(title,parent); result=[None]; var=tk.StringVar(value=initialvalue)
+        tk.Label(w,text=text,wraplength=360,justify='left',fg=WHITE,bg=BG,font=(FONT,11,'bold'),padx=18,pady=12).pack(fill='x')
+        entry=ttk.Entry(w,textvariable=var,style='Rounded.TEntry',width=36,font=(FONT,12)); entry.pack(fill='x',padx=18,pady=(0,12))
+        buttons=tk.Frame(w,bg=BG); buttons.pack(fill='x',padx=16,pady=(0,14))
+        def ok(): result[0]=var.get(); w.destroy()
+        self.btn(buttons,'OK',ok,True).pack(side='right'); self.btn(buttons,'Cancel',w.destroy).pack(side='right',padx=(0,8)); entry.bind('<Return>',lambda e:ok()); entry.selection_range(0,'end')
+        self.run_dialog(w,parent,focus=entry); return result[0]
+
     def edit(self,c):
-        w=tk.Toplevel(self.root); w.title('Edit Contact'); w.configure(bg=BG); w.transient(self.root); w.grab_set(); entries={}
+        w=self.dialog_window('Edit Contact',self.root); entries={}
         tk.Label(w,text='Local contact edits (source is unchanged)',bg=BG,fg=MUTED,font=(FONT,10,'bold')).pack(padx=18,pady=10)
         for key,label,value in [('name','Name',c['name']),('company','Company',c['company']),('phones','Phone numbers (separate with semicolons)','; '.join(c['phones'])),('email','Email',c['email'])]:
             tk.Label(w,text=label,bg=BG,fg=WHITE,font=(FONT,10,'bold'),anchor='w').pack(fill='x',padx=18)
@@ -366,16 +615,17 @@ class App:
         def save():
             values={k:v.get().strip() for k,v in entries.items()}; values['phones']=[p.strip() for p in values['phones'].split(';') if p.strip()]
             values['quick_name']=values['name']
-            if not values['name']: messagebox.showwarning('Edit Contact','A name is required.',parent=w); return
+            if not values['name']: self.alert('Edit Contact','A name is required.',parent=w); return
             if self.safe(lambda:(self.prefs.edit(c['id'],values),True)[1]): w.destroy(); self.apply_preferences(); self.toast('Contact updated locally')
-        self.btn(w,'Save Changes',save,True).pack(pady=10)
+        buttons=tk.Frame(w,bg=BG); buttons.pack(fill='x',padx=18,pady=(8,16)); self.btn(buttons,'Cancel',w.destroy).pack(side='right'); self.btn(buttons,'Save Changes',save,True).pack(side='right',padx=(0,8))
+        self.run_dialog(w,self.root,center=True)
 
     def delete(self,c):
-        if messagebox.askyesno('Delete User',f'Are you sure you want to permanently remove "{c["name"]}" from Contacts Manager?\n\nThis removes the contact from this manager and all groups. The original Outlook or imported contact is not deleted.',icon='warning',parent=self.root):
+        if self.confirm('Delete User',f'Are you sure you want to permanently remove "{c["name"]}" from Contacts Manager?\n\nThis removes the contact from this manager and all groups. The original Outlook or imported contact is not deleted.',icon='warning',parent=self.root):
             if self.safe(lambda:(self.prefs.exclude(c['id']),True)[1]): self.apply_preferences(); self.toast('Contact removed from manager')
 
     def restore_removed(self):
-        if messagebox.askyesno('Restore contacts','Restore all locally removed contacts for this profile? Groups are not restored.',parent=self.root): self.safe(self.prefs.restore); self.apply_preferences()
+        if self.confirm('Restore contacts','Restore all locally removed contacts for this profile? Groups are not restored.',parent=self.root): self.safe(self.prefs.restore); self.apply_preferences()
 
     def apply_preferences(self):
         self.contacts=self.prefs.apply(self.raw_contacts); self.contacts.sort(key=lambda c:c['name'].casefold()); self.update_info(); self.render(); self.render_dock()
@@ -384,15 +634,15 @@ class App:
         self.modal+=1
         try:
             phones=c['phones']
-            if not phones: messagebox.showinfo('Call','No number on this contact.',parent=parent); return
+            if not phones: self.alert('Call','No number on this contact.',parent=parent); return
             number=phones[0]
             if len(phones)>1:
-                number=simpledialog.askstring('Choose number','Enter one of these numbers:\n'+'\n'.join(phones),initialvalue=number,parent=parent)
+                number=self.prompt('Choose number','Enter one of these numbers:\n'+'\n'.join(phones),initialvalue=number,parent=parent)
                 if number not in phones:return
-            if self.demo: messagebox.showinfo('Demo',f'Would open Teams for {c["name"]}\n{number}\nNo actual call placed.',parent=parent); return
+            if self.demo: self.alert('Demo',f'Would open Teams for {c["name"]}\n{number}\nNo actual call placed.',parent=parent); return
             try: url=call_url(number)
-            except ValueError as e: messagebox.showwarning('Call',str(e),parent=parent); return
-            if not webbrowser.open(url): messagebox.showwarning('Call','Could not open the Teams link.',parent=parent)
+            except ValueError as e: self.alert('Call',str(e),parent=parent); return
+            if not webbrowser.open(url): self.alert('Call','Could not open the Teams link.',parent=parent)
         finally:
             self.modal-=1
 
@@ -404,12 +654,27 @@ class App:
         return self.root.winfo_screenwidth(),self.root.winfo_screenheight()-45
 
     def dock_action_button(self,parent,rowbg,c,fav):
-        if fav:
-            btn=self.flat_button(parent,self.STAR,lambda c=c:self.remove_group('Favorites',c),bg=rowbg,hover=rowbg,size=14,width=2,padx=4,pady=3)
-            btn.bind('<Enter>',lambda _ , b=btn: b.configure(text=self.MINUS,bg=rowbg,fg=RED))
-            btn.bind('<Leave>',lambda _ , b=btn: b.configure(text=self.STAR,bg=rowbg,fg=WHITE))
-            return btn
-        return self.flat_button(parent,self.PLUS,lambda c=c:self.add_group('Favorites',c),bg=rowbg,hover=rowbg,size=14,width=2,padx=4,pady=3)
+        command=(lambda:self.remove_group('Favorites',c)) if fav else (lambda:self.add_group('Favorites',c))
+        return self.flat_button(parent,self.STAR if fav else self.PLUS,command,bg=rowbg,hover=rowbg,size=14,width=2,padx=4,pady=3)
+
+    def bind_dock_row_hover(self,row,info,top,sub,button,rowbg,fav):
+        # Row highlighting follows the pointer across child widgets without
+        # flashing or rebuilding the contact list. The action gets its own glyph.
+        hoverbg=ROW_HOVER if rowbg==ROW else ALT_HOVER
+        def paint(active,action=False):
+            color=hoverbg if active else rowbg
+            for widget in (row,info,top,sub): widget.configure(bg=color)
+            text=(self.MINUS if fav else self.STAR) if action else (self.STAR if fav else self.PLUS)
+            button.configure(text=text,style=self.flat_style(bg=color,hover=('#344b3d' if action else color),size=14,width=2,padx=4,pady=3,fg=RED if action and fav else WHITE))
+        def check():
+            if not row.winfo_exists(): return
+            x,y=self.root.winfo_pointerxy(); widget=self.root.winfo_containing(x,y)
+            if widget in (row,info,top,sub,button): paint(True,widget==button)
+            else: paint(False)
+        def enter(e): paint(True,e.widget==button)
+        def leave(e): self.root.after_idle(check)
+        for widget in (row,info,top,sub,button):
+            widget.bind('<Enter>',enter,add='+'); widget.bind('<Leave>',leave,add='+')
 
     def render_dock(self):
         if not hasattr(self,'inner'): return
@@ -422,10 +687,11 @@ class App:
             info=tk.Frame(row,bg=rowbg,cursor='hand2'); info.pack(side='left',fill='both',expand=True)
             top=tk.Label(info,text=c.get('quick_name') or c['name'],fg=WHITE,bg=rowbg,font=(FONT,11,'bold'),anchor='w',wraplength=230,justify='left',cursor='hand2')
             top.pack(fill='x')
-            sub=tk.Label(info,text=format_phone(c['phones'][0]) if c['phones'] else 'No phone number',fg=MUTED,bg=rowbg,font=(FONT,9,'bold'),anchor='w',wraplength=230,justify='left',cursor='hand2')
+            sub=tk.Label(info,text=aligned_phone(c['phones'][0]) if c['phones'] else 'No phone number',fg=MUTED,bg=rowbg,font=(FONT,9,'bold'),anchor='w',wraplength=230,justify='left',cursor='hand2')
             sub.pack(fill='x',pady=(1,0))
             for widget in (info,top,sub): widget.bind('<Button-1>',lambda e,c=c:self.call(c,self.dock))
-            self.dock_action_button(row,rowbg,c,c['id'] in fav).pack(side='right',padx=(8,0))
+            action=self.dock_action_button(row,rowbg,c,c['id'] in fav); action.pack(side='right',padx=(8,0))
+            self.bind_dock_row_hover(row,info,top,sub,action,rowbg,c['id'] in fav)
         if not items:
             tk.Label(self.inner,text='No matching contacts' if q else 'Search contacts to add Speed Dial',bg=GREEN,fg=MUTED,font=(FONT,10,'bold')).pack(pady=14)
         if len(items)>150:
@@ -508,18 +774,6 @@ class App:
     def wheel(self,e):
         if self.expanded:self.canvas.yview_scroll(-1 if getattr(e,'num',0)==4 or getattr(e,'delta',0)>0 else 1,'units')
 
-    def resize_columns(self, event=None):
-        if event is not None and event.widget is not self.root:
-            return
-        try:
-            total=max(760,self.tree.winfo_width()-6)
-        except tk.TclError:
-            return
-        action=84
-        remaining=max(500,total-action)
-        name=max(250,int(remaining*0.40)); company=max(180,int(remaining*0.31)); phone=max(170,remaining-name-company)
-        self.tree.column('name',width=name); self.tree.column('company',width=company); self.tree.column('phone',width=phone); self.tree.column('action',width=action)
-
     def exit(self):
         self.closing=True
         for job in self.root.tk.splitlist(self.root.tk.call('after','info')):
@@ -529,26 +783,64 @@ class App:
 
     def reload_sources(self,live=None):
         try: contacts,demo,profile,old_profile,counts,warnings=load_sources(self.cfg,live)
-        except Exception as exc: self.status.set('Local contact read failed • previous list retained • '+str(exc)); return
-        if profile!=self.profile:self.group='All Contacts'
+        except Exception as exc:
+            self.source_detail='Local contact read failed; previous list retained • '+str(exc)
+            self.update_info(); return
+        # Distinguish a missing/unreadable snapshot from a successful empty
+        # mailbox. Preserve already-loaded contacts only for this same profile.
+        if profile==self.profile and live is None and old_profile is None:
+            previous=[c for c in self.raw_contacts if c.get('source')=='microsoft']
+            if previous:
+                contacts=[c for c in contacts if c.get('source') not in ('microsoft','demo')]+previous
+                demo=False
+                warnings.append('Local Outlook snapshot unavailable; keeping loaded contacts.')
+        if profile!=self.profile:
+            self.group='All Contacts'; self.last_success=None
         self.profile=profile; self.prefs.select(profile,old_profile); self.raw_contacts=contacts; self.demo=demo
-        self.sync_detail='; '.join(warnings); self.apply_preferences(); self.render_tabs()
+        self.source_detail='; '.join(warnings)
+        self.apply_preferences(); self.render_tabs()
 
     def update_info(self):
         labels={'microsoft':'Outlook','phone':'Phone','google':'Google','demo':'Demo'}
         counts={k:sum(c.get('source')==k for c in self.contacts) for k in labels}
         self.info.configure(text='   •   '.join([f'Total: {len(self.contacts):,}',*[f'{labels[k]}: {v:,}' for k,v in counts.items() if v]]))
         last=last_sync(self.cfg)
-        stamp=last.strftime('%b %d, %Y  %I:%M %p').replace('  0','  ') if last else 'Not yet synced'
-        self.status.set('Last Sync: '+stamp+('  •  '+self.sync_detail if self.sync_detail else '')+('  •  Demo' if self.demo else ''))
+        if last is not None: self.last_success=last
+        stamp=self.last_success.strftime('%b %d, %Y  %I:%M %p').replace('  0','  ') if self.last_success else 'Not yet synced'
+        details=[d for d in (self.config_error,self.cfg.get('_configuration_notice',''),self.sync_detail,self.source_detail) if d]
+        if counts['microsoft'] and (self.config_error or self.sync_detail.startswith('Sync failed')):
+            details.insert(0,'Offline • cached Outlook contacts')
+        if self.demo: details.append('Demo')
+        self.status.set('Last Sync: '+stamp+('  •  '+'  •  '.join(details) if details else ''))
+
+    def read_settings(self):
+        # Re-read on refresh, but never change accounts during an in-flight sync.
+        if self.busy: return
+        cfg,error=runtime_config()
+        if error and not cfg and self.cfg:
+            cfg=self.cfg  # current verified local identity only; sync stays blocked
+        old=self.cfg
+        self.cfg,self.config_error=cfg,error
+        if any(old.get(k)!=cfg.get(k) for k in ('tenant_id','client_id','expected_email','user_alias')):
+            self.graph=None
+            self.sync_detail=''
+        alias=cfg.get('user_alias','').strip() or 'Randall'
+        if alias!=self.alias:
+            self.alias=alias
+            self.title.configure(text=f'{alias} | Contacts')
+            self.layout_dock()
 
     def connect(self):
         if self.busy:return
-        if not configured(self.cfg): messagebox.showerror('Setup required','Configure configuration/microsoft_sync.json, then reopen the application.',parent=self.root); return
+        self.read_settings()
+        self.reload_sources()
+        if self.config_error:
+            self.alert('Configuration error',self.config_error+'\nFix microsoft_sync.json and press Refresh.',parent=self.root); return
+        if not configured(self.cfg): self.alert('Setup required','Configure configuration/microsoft_sync.json, then reopen the application.',parent=self.root); return
         self.start(True)
 
     def refresh(self):
-        self.reload_sources(); self.start(False)
+        self.read_settings(); self.reload_sources(); self.start(False)
 
     def refresh_ms(self):
         return self.cfg.get('refresh_seconds',120)*1000
@@ -557,7 +849,7 @@ class App:
         self.refresh(); self.root.after(self.refresh_ms(),self.auto)
 
     def start(self,interactive):
-        if self.busy or not configured(self.cfg):return
+        if self.busy or self.config_error or not configured(self.cfg):return
         self.busy=True; self.sync_detail='Syncing Outlook…'; self.update_info()
         def worker():
             try:
@@ -572,7 +864,8 @@ class App:
         if self.closing:return
         try:
             state,data=self.messages.get_nowait(); self.busy=False
-            if state=='ok': self.reload_sources(data)
+            if state=='ok':
+                self.sync_detail=''; self.reload_sources(data)
             else: self.sync_detail='Sync failed; use Connect if sign-in is required • '+data; self.update_info()
         except queue.Empty: pass
         self.root.after(150,self.poll)
@@ -585,4 +878,4 @@ class App:
             with open(path,'w',encoding='utf-8-sig',newline='') as f:
                 w=csv.writer(f); w.writerow(['Name','Company','Phones','Email']); w.writerows([[safe(c['name']),safe(c['company']),safe('; '.join(c['phones'])),safe(c['email'])] for c in self.contacts])
         except OSError as e:
-            messagebox.showerror('Export',str(e),parent=self.root)
+            self.alert('Export',str(e),parent=self.root)

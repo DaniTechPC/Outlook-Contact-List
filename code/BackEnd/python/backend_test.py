@@ -4,7 +4,7 @@ import sys
 import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '@ContactSyncing' / 'python'))
-from app_paths import ensure_project_dirs, load_config
+from app_paths import ensure_project_dirs, load_config, runtime_config
 from contact_storage import load_demo
 from graph_client import Graph
 from phone_import import scan_phone, scan_google
@@ -22,7 +22,9 @@ def main():
     if args.command == 'init': print('Project directories and Microsoft configuration ready.'); return
     if args.command == 'demo': print(f'{len(load_demo())} demo contacts loaded from JSON.'); return
     if args.command == 'list':
-        contacts, demo, _, _, counts, warnings = load_sources(load_config())
+        cfg, error = runtime_config()
+        contacts, demo, _, _, counts, warnings = load_sources(cfg)
+        if error: print("Warning:", error)
         print(f'Contact list: {len(contacts)} records (demo={demo}); {counts}')
         for warning in warnings: print('Warning:', warning)
         return

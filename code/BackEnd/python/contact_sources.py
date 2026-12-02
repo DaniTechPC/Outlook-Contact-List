@@ -16,22 +16,31 @@ def configured(cfg):
         return False
 
 
+def cache_identity(cfg):
+    # Client ID is only required for authentication, not for reading an
+    # already verified local snapshot of the same tenant and mailbox.
+    try:
+        email=cfg['expected_email'].strip().casefold()
+        return (str(uuid.UUID(cfg['tenant_id'].strip())),email) if email else None
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return None
+
+
 def profile_key(cfg):
-    if not configured(cfg):
-        return 'local'
-    return 'mailbox:' + str(uuid.UUID(cfg['tenant_id'].strip())) + ':' + cfg['expected_email'].strip().casefold()
+    identity=cache_identity(cfg)
+    return 'mailbox:' + ':'.join(identity) if identity else 'local'
 
 
 def load_microsoft(cfg):
-    if not configured(cfg):
+    identity=cache_identity(cfg)
+    if not identity:
         return [], None, []
-    email = cfg['expected_email'].strip().casefold()
-    tenant = str(uuid.UUID(cfg['tenant_id'].strip()))
+    tenant,email=identity
     candidates, warnings = [], []
     for path in sorted((CONTACTS_DIR / 'Microsoft').glob('*/contacts.json')):
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
-            if data.get('account','').casefold() != email:
+            if data.get('account','').strip().casefold() != email:
                 continue
             if 'tenant_id' not in data:
                 warnings.append('Old Microsoft snapshot: sync once to verify tenant and upgrade it.')
@@ -83,7 +92,7 @@ def load_sources(cfg, live=None):
     counts['microsoft'] = len(microsoft)
     contacts = microsoft + local
     # Do not mix demo records into a real mailbox or a real import.
-    demo = not configured(cfg) and not contacts and not warnings and not any(
+    demo = not cache_identity(cfg) and not configured(cfg) and not contacts and not warnings and not any(
         p.is_file() and p.suffix.lower()=='.vcf' for folder in ('Phone','GoogleContacts')
         for p in (CONTACTS_DIR / folder).glob('*'))
     if demo:
@@ -93,16 +102,18 @@ def load_sources(cfg, live=None):
 
 
 def last_sync(cfg):
-    if not configured(cfg): return None
+    identity=cache_identity(cfg)
+    if not identity: return None
     from datetime import datetime
-    email = cfg['expected_email'].strip().casefold()
-    tenant = str(uuid.UUID(cfg['tenant_id'].strip()))
+    tenant,email=identity
     dates = []
     identities = set()
     for path in (CONTACTS_DIR/'Microsoft').glob('*/contacts.json'):
         try:
             d = json.loads(path.read_text(encoding='utf-8'))
-            if d.get('account','').casefold()==email and d.get('tenant_id')==tenant and d.get('profile_id'):
+            if d.get('account','').strip().casefold()==email and d.get('tenant_id')==tenant and d.get('profile_id') and isinstance(d.get('contacts'),list):
+                # Reject malformed snapshots before reporting a successful sync.
+                for c in d['contacts']: normalize(c)
                 identities.add(d['profile_id'])
                 dates.append(datetime.fromisoformat(d['retrieved_at_utc']).astimezone())
         except (OSError,ValueError,KeyError,TypeError,AttributeError): pass
