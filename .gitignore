@@ -1,0 +1,21 @@
+# Dependency environment, download cache and packaging intermediates
+/build/AllDependencies/
+/Outlook Contact List.exe
+
+# Private contact data. Track empty folder markers only.
+/@Contacts/**
+!/@Contacts/Microsoft/
+!/@Contacts/Phone/
+!/@Contacts/Demo/
+!/@Contacts/Microsoft/.gitkeep
+!/@Contacts/Phone/.gitkeep
+!/@Contacts/Demo/.gitkeep
+
+# User-specific configuration is generated locally, never tracked.
+/configuration/*
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+*.log

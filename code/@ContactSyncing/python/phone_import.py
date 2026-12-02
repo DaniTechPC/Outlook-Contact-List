@@ -1,0 +1,50 @@
+"""Read common UTF-8 vCard 3.0/4.0 exports; original files remain untouched."""
+import hashlib
+import re
+from app_paths import CONTACTS_DIR
+
+
+def unescape(value):
+    return re.sub(r'\\([nN,;\\])', lambda m: '\n' if m[1].lower() == 'n' else m[1], value)
+
+
+def parse_vcf(path):
+    data = path.read_text(encoding='utf-8-sig')
+    lines = re.sub(r'\r?\n[ \t]', '', data).splitlines()
+    result, card = [], None
+    for line in lines:
+        if line.upper() == 'BEGIN:VCARD':
+            if card is not None: raise ValueError('Nested vCard.')
+            card = {}
+        elif line.upper() == 'END:VCARD':
+            if card is None: raise ValueError('Unexpected END:VCARD.')
+            if card.get('VERSION', [''])[0] not in ('3.0','4.0'):
+                raise ValueError('Only vCard 3.0/4.0 is supported in this pilot.')
+            name = unescape(card.get('FN',[''])[0])
+            if not name:
+                name = ' '.join(unescape(x) for x in card.get('N',[''])[0].split(';') if x).strip()
+            phones = [unescape(re.sub(r'^tel:', '', v, flags=re.I)) for v in card.get('TEL',[])]
+            uid = card.get('UID',[''])[0] or str(len(result))
+            key = hashlib.sha256((path.name+'\0'+uid).encode()).hexdigest()[:24]
+            result.append({'id':'phone:'+key,'name':name or '(Unnamed contact)',
+                           'company':unescape(card.get('ORG',[''])[0]),
+                           'phones':list(dict.fromkeys(v for v in phones if v)),
+                           'email':', '.join(unescape(v) for v in card.get('EMAIL',[]))})
+            card = None
+        elif card is not None:
+            if ':' not in line: raise ValueError('Invalid vCard field.')
+            field, value = line.split(':',1)
+            name = field.split(';',1)[0].split('.')[-1].upper()
+            if name in ('FN','N','ORG','TEL','EMAIL','UID','VERSION'):
+                if 'ENCODING=QUOTED-PRINTABLE' in field.upper() or 'ENCODING=BASE64' in field.upper():
+                    raise ValueError('Legacy encoded contact fields are not supported.')
+                card.setdefault(name,[]).append(value)
+        elif line.strip(): raise ValueError('Unexpected data outside vCard.')
+    if card is not None or not result: raise ValueError('Incomplete or empty vCard file.')
+    return result
+
+
+def scan_phone():
+    folder = CONTACTS_DIR / 'Phone'
+    return [(path, parse_vcf(path)) for path in sorted(folder.iterdir())
+            if path.is_file() and path.suffix.lower() == '.vcf']
