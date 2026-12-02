@@ -12,8 +12,13 @@ CONFIG_DIR = PROJECT_ROOT / 'configuration'
 CONFIG_FILE = CONFIG_DIR / 'microsoft_sync.json'
 CONTACTS_DIR = PROJECT_ROOT / '@Contacts'
 FAVORITES_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'RandallContacts'
-DEFAULT_CONFIG = {'tenant_id':'YOUR-TENANT-ID','client_id':'YOUR-APPLICATION-CLIENT-ID',
-                  'expected_email':'','user_alias':'','refresh_seconds':120}
+DEFAULT_CONFIG = {
+    "tenant_id": "YOUR-TENANT-ID",
+    "client_id": "YOUR-APPLICATION-CLIENT-ID",
+    "expected_email": "OUTLOOK-EMAIL",
+    "user_alias": "NAME-FOR-PROGRAM",
+    "refresh_seconds": 120
+}
 
 
 def ensure_project_dirs():
@@ -108,6 +113,8 @@ def runtime_config():
     except OSError:
         # A cache-write failure must not disable working authentication.
         pass
+    if cfg == DEFAULT_CONFIG:
+        return cfg, ''
     if cfg.get('expected_email','').strip():
         import uuid
         for key in ('tenant_id','client_id'):
