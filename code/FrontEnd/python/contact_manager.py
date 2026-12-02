@@ -11,6 +11,37 @@ from icon_data import ICON_PNG
 BG='#0d100f'; PANEL='#171c19'; ROW='#1f2522'; ALT='#151917'; GREEN='#173d32'; ACCENT='#397759'; WHITE='#f5faf7'; MUTED='#c1d0c8'; RED='#ff817d'; FONT='Segoe UI'
 
 
+def format_phone(value):
+    """Format North American numbers for display, without changing raw data.
+
+    Preserve other international numbers and unfamiliar dialing strings.
+    Never infer a missing area code or country code.
+    """
+    original = str(value or '').strip()
+    if not original:
+        return ''
+    # Preserve common extensions rather than treating them as phone digits.
+    extension = re.search(r'(?:\s*(?:ext\.?|extension|x|#)\s*|;ext=)([0-9]+)\s*$', original, re.IGNORECASE)
+    base = original[:extension.start()].strip() if extension else original
+    if not re.fullmatch(r'\+?[0-9\s().-]+', base):
+        return original
+    digits = re.sub(r'[^0-9]', '', base)
+    prefix = ''
+    if base.startswith('+'):
+        if len(digits) != 11 or not digits.startswith('1'):
+            return original
+        prefix, digits = '+1 ', digits[1:]
+    elif len(digits) == 11 and digits.startswith('1'):
+        prefix, digits = '+1 ', digits[1:]
+    if len(digits) == 10:
+        result = f'{prefix}({digits[:3]}) {digits[3:6]}-{digits[6:]}'
+    elif len(digits) == 7 and not prefix:
+        result = f'{digits[:3]}-{digits[3:]}'
+    else:
+        return original
+    return result + (f' ext. {extension.group(1)}' if extension else '')
+
+
 def matches(c, text):
     q=text.strip().casefold()
     if not q:
@@ -51,7 +82,7 @@ class App:
             m.add_command(label=label,command=cmd)
         m.add_separator(); m.add_command(label='Exit Program',foreground=RED,command=self.exit)
 
-        searchbar=tk.Frame(root,bg=BG,padx=22,pady=(12,8)); searchbar.pack(fill='x')
+        searchbar=tk.Frame(root,bg=BG,padx=22); searchbar.pack(fill='x',pady=(12,8))
         self.query=tk.StringVar(); self.query.trace_add('write',lambda *_:self.render())
         self.entry=ttk.Entry(searchbar,textvariable=self.query,font=(FONT,13,'bold'),style='Rounded.TEntry')
         self.entry.pack(side='left',fill='x',expand=True,padx=(0,10))
@@ -71,7 +102,7 @@ class App:
         self.tabs_inner.bind('<Configure>',lambda e:self.tab_scroll())
         self.tabs_canvas.bind('<Configure>',lambda e:self.tab_scroll())
 
-        content=tk.Frame(root,bg=BG,padx=22,pady=(0,12)); content.pack(fill='both',expand=True)
+        content=tk.Frame(root,bg=BG,padx=22); content.pack(fill='both',expand=True,pady=(0,12))
         self.tree=ttk.Treeview(content,columns=('name','company','phone','action'),show='headings',selectmode='browse',style='Contacts.Treeview')
         for key,label,width in [('name','Name',340),('company','Company',270),('phone','Phone',250),('action','',86)]:
             self.tree.heading(key,text=label)
@@ -84,9 +115,9 @@ class App:
         self.tree.bind('<Motion>',self.tree_motion,add='+'); self.tree.bind('<Leave>',self.tree_leave,add='+')
         root.bind('<Configure>',self.resize_columns,add='+')
 
-        foot=tk.Frame(root,bg=BG,padx=22,pady=(0,12)); foot.pack(fill='x')
-        self.notice=tk.Label(foot,text='',bg=BG,fg=MUTED,font=(FONT,10,'bold'),anchor='w'); self.notice.pack(side='left',fill='x',expand=True)
-        self.btn(foot,'Call Selected',self.selected_call,True).pack(side='right')
+        foot=tk.Frame(root,bg=BG,padx=22); foot.pack(fill='x',pady=(0,12))
+        self.call_button=self.btn(foot,'Call Selected',self.selected_call,True); self.call_button.pack(side='left')
+        self.notice=tk.Label(foot,text='',bg=BG,fg=MUTED,font=(FONT,10,'bold'),anchor='w'); self.notice.pack(side='left',fill='x',expand=True,padx=(14,0))
 
         self.dock=tk.Toplevel(root); self.dock.withdraw(); self.dock.overrideredirect(True); self.dock.attributes('-topmost',True); self.dock.configure(bg=GREEN)
         self.dock_body=tk.Frame(self.dock,bg=GREEN,padx=0,pady=0); self.dock_body.pack(fill='both',expand=True)
@@ -252,7 +283,7 @@ class App:
         old=self.tree.selection(); view=self.tree.yview(); self.tree.delete(*self.tree.get_children())
         for n,c in enumerate(self.visible_contacts()):
             action=self.current_action_text(c['id'], hovered=(c['id']==self.hover_action_row))
-            self.tree.insert('','end',iid=c['id'],values=(self.name_prefix(c['id'])+c['name'],c['company'],c['phones'][0] if c['phones'] else '', action),tags=('even' if n%2==0 else 'odd',))
+            self.tree.insert('','end',iid=c['id'],values=(self.name_prefix(c['id'])+c['name'],c['company'],format_phone(c['phones'][0]) if c['phones'] else '', action),tags=('even' if n%2==0 else 'odd',))
         if old and self.tree.exists(old[0]): self.tree.selection_set(old[0])
         if view: self.tree.yview_moveto(view[0])
         self.resize_columns()
@@ -391,7 +422,7 @@ class App:
             info=tk.Frame(row,bg=rowbg,cursor='hand2'); info.pack(side='left',fill='both',expand=True)
             top=tk.Label(info,text=c.get('quick_name') or c['name'],fg=WHITE,bg=rowbg,font=(FONT,11,'bold'),anchor='w',wraplength=230,justify='left',cursor='hand2')
             top.pack(fill='x')
-            sub=tk.Label(info,text=c['phones'][0] if c['phones'] else 'No phone number',fg=MUTED,bg=rowbg,font=(FONT,9,'bold'),anchor='w',wraplength=230,justify='left',cursor='hand2')
+            sub=tk.Label(info,text=format_phone(c['phones'][0]) if c['phones'] else 'No phone number',fg=MUTED,bg=rowbg,font=(FONT,9,'bold'),anchor='w',wraplength=230,justify='left',cursor='hand2')
             sub.pack(fill='x',pady=(1,0))
             for widget in (info,top,sub): widget.bind('<Button-1>',lambda e,c=c:self.call(c,self.dock))
             self.dock_action_button(row,rowbg,c,c['id'] in fav).pack(side='right',padx=(8,0))
@@ -477,7 +508,9 @@ class App:
     def wheel(self,e):
         if self.expanded:self.canvas.yview_scroll(-1 if getattr(e,'num',0)==4 or getattr(e,'delta',0)>0 else 1,'units')
 
-    def resize_columns(self, *_):
+    def resize_columns(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
         try:
             total=max(760,self.tree.winfo_width()-6)
         except tk.TclError:
