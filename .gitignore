@@ -6,10 +6,12 @@
 /@Contacts/**
 !/@Contacts/Microsoft/
 !/@Contacts/Phone/
+!/@Contacts/GoogleContacts/
 !/@Contacts/Demo/
 !/@Contacts/Microsoft/.gitkeep
 !/@Contacts/Phone/.gitkeep
 !/@Contacts/Demo/.gitkeep
+!/@Contacts/GoogleContacts/.gitkeep
 
 # User-specific configuration is generated locally, never tracked.
 /configuration/*

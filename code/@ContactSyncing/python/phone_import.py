@@ -8,7 +8,7 @@ def unescape(value):
     return re.sub(r'\\([nN,;\\])', lambda m: '\n' if m[1].lower() == 'n' else m[1], value)
 
 
-def parse_vcf(path):
+def parse_vcf(path, source="phone"):
     data = path.read_text(encoding='utf-8-sig')
     lines = re.sub(r'\r?\n[ \t]', '', data).splitlines()
     result, card = [], None
@@ -24,9 +24,9 @@ def parse_vcf(path):
             if not name:
                 name = ' '.join(unescape(x) for x in card.get('N',[''])[0].split(';') if x).strip()
             phones = [unescape(re.sub(r'^tel:', '', v, flags=re.I)) for v in card.get('TEL',[])]
-            uid = card.get('UID',[''])[0] or str(len(result))
+            uid = card.get('UID',[''])[0] or repr((name, phones, card.get('EMAIL',[]), card.get('ORG',[])))
             key = hashlib.sha256((path.name+'\0'+uid).encode()).hexdigest()[:24]
-            result.append({'id':'phone:'+key,'name':name or '(Unnamed contact)',
+            result.append({'id':source+':'+key,'name':name or '(Unnamed contact)',
                            'company':unescape(card.get('ORG',[''])[0]),
                            'phones':list(dict.fromkeys(v for v in phones if v)),
                            'email':', '.join(unescape(v) for v in card.get('EMAIL',[]))})
@@ -44,7 +44,15 @@ def parse_vcf(path):
     return result
 
 
-def scan_phone():
-    folder = CONTACTS_DIR / 'Phone'
-    return [(path, parse_vcf(path)) for path in sorted(folder.iterdir())
+def scan_folder(folder_name, source):
+    folder = CONTACTS_DIR / folder_name
+    return [(path, parse_vcf(path, source)) for path in sorted(folder.glob('*'))
             if path.is_file() and path.suffix.lower() == '.vcf']
+
+
+def scan_phone():
+    return scan_folder('Phone', 'phone')
+
+
+def scan_google():
+    return scan_folder('GoogleContacts', 'google')

@@ -7,6 +7,12 @@ set "VENV=%DEPS%\venv"
 set "VPY=%VENV%\Scripts\python.exe"
 set "EXE=%ROOT%\Outlook Contact List.exe"
 
+tasklist /FI "IMAGENAME eq Outlook Contact List.exe" | findstr /I /C:"Outlook Contact List.exe" >nul
+if not errorlevel 1 (
+    echo Close Outlook Contact List completely using More Options - Exit Program, then retry.
+    goto :failed
+)
+
 if not exist "%DEPS%" mkdir "%DEPS%" || goto :failed
 if not exist "%DEPS%\tmp" mkdir "%DEPS%\tmp" || goto :failed
 set "TEMP=%DEPS%\tmp"
@@ -47,12 +53,15 @@ echo [2/3] Installing dependencies into build\AllDependencies...
 echo [3/3] Building Windows executable...
 "%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed ^
  --name "Outlook Contact List" ^
- --distpath "%ROOT%" --workpath "%DEPS%\pyinstaller-work" --specpath "%DEPS%\spec" ^
+ --icon "%ROOT%\code\FrontEnd\python\contacts.ico" ^
+ --distpath "%DEPS%\dist" --workpath "%DEPS%\pyinstaller-work" --specpath "%DEPS%\spec" ^
  --paths "%ROOT%\code\BackEnd\python" ^
  --paths "%ROOT%\code\FrontEnd\python" ^
  --paths "%ROOT%\code\@ContactSyncing\python" ^
  --paths "%ROOT%\code\@CallForwarding\python" ^
  "%ROOT%\code\BackEnd\python\main.py" || goto :failed
+if not exist "%DEPS%\dist\Outlook Contact List.exe" goto :failed
+move /Y "%DEPS%\dist\Outlook Contact List.exe" "%EXE%" >nul || goto :failed
 if not exist "%EXE%" goto :failed
  echo.
  echo BUILD SUCCESSFUL: "%EXE%"

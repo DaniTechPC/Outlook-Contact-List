@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import tempfile
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from app_paths import CONTACTS_DIR
@@ -41,12 +42,54 @@ def atomic_json(path, data):
             tmp.unlink(missing_ok=True)
 
 
-def save_microsoft(tenant, profile, account, raw, folders):
+def alias_folder(alias, fallback):
+    # Preserve ordinary spaces, dashes and Unicode. Windows reserved names and
+    # path separators cannot be used literally; the display alias is unchanged.
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', alias).strip().rstrip('. ')
+    if not name or name in ('.','..'):
+        return fallback
+    if re.match(r'^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)', name, re.I):
+        name = '_' + name
+    if len(name.encode('utf-16-le')) > 160:
+        while len(name.encode('utf-16-le')) > 140:
+            name = name[:-1]
+        name = name.rstrip('. ') + '-' + fallback[:8]
+    return name
+
+
+def save_microsoft(tenant, profile, account, raw, folders, alias=''):
     if not profile or not account:
         raise ValueError('Account identity unavailable; snapshot not saved.')
     key = hashlib.sha256((tenant + ':' + profile).encode()).hexdigest()[:24]
-    path = CONTACTS_DIR / 'Microsoft' / key / 'contacts.json'
+    base = CONTACTS_DIR / 'Microsoft'
+    name = alias_folder(alias, key)
+    def same_identity(path):
+        try:
+            d = json.loads(path.read_text(encoding='utf-8'))
+            return d.get('tenant_id') == tenant and d.get('profile_id') == profile and d.get('account','').casefold() == account.casefold()
+        except (OSError, ValueError, AttributeError):
+            return False
+    # Don't overwrite another account's data or an unknown existing folder.
+    path = base / name / 'contacts.json'
+    if path.parent.exists() and not same_identity(path):
+        path = base / (name + '-' + key) / 'contacts.json'
+    if path.parent.exists() and not same_identity(path):
+        raise ValueError('Microsoft alias folder is occupied by an unrelated or unreadable snapshot.')
     atomic_json(path, {'source':'Microsoft Graph','account':account,
-                       'retrieved_at_utc':datetime.now(timezone.utc).isoformat(),
+                       'tenant_id':tenant,'profile_id':profile,
+                       'user_alias':alias,'retrieved_at_utc':datetime.now(timezone.utc).isoformat(),
                        'contact_count':len(raw),'folders':folders,'contacts':raw})
+    # Only after a complete replacement succeeds, remove older snapshots for
+    # this exact identity. Leave folders with other files intact.
+    for old in base.glob('*/contacts.json'):
+        if old.resolve() != path.resolve() and same_identity(old):
+            try:
+                previous = json.loads(old.read_text(encoding='utf-8'))
+                previous_name = alias_folder(previous.get('user_alias',''), key)
+                if old.parent.name.casefold() not in (key.casefold(), previous_name.casefold(), (previous_name+'-'+key).casefold()):
+                    continue  # don't remove manually copied backups
+                old.unlink()
+                if not any(old.parent.iterdir()): old.parent.rmdir()
+            except (OSError, ValueError, TypeError):
+                pass
     return path

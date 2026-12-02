@@ -1,4 +1,4 @@
-"""Read-only Microsoft Graph pilot. No secrets or token files."""
+"""Read-only Microsoft Graph pilot with a protected Windows token cache."""
 from urllib.parse import urlparse, quote
 
 BASE = 'https://graph.microsoft.com/v1.0'
@@ -6,25 +6,42 @@ BASE = 'https://graph.microsoft.com/v1.0'
 def normalize(raw):
     phones = [*(raw.get('businessPhones') or []), raw.get('mobilePhone'), *(raw.get('homePhones') or [])]
     return {'id': raw['id'], 'name': raw.get('displayName') or '(Unnamed contact)',
+            'quick_name': ' '.join(filter(None,(raw.get('givenName'),raw.get('surname')))),
             'company': raw.get('companyName') or '', 'phones': list(dict.fromkeys(p for p in phones if p)),
             'email': ', '.join(e.get('address','') for e in (raw.get('emailAddresses') or []) if e.get('address'))}
 
 class Graph:
-    def __init__(self, tenant, client, expected_email=""):
+    def __init__(self, tenant, client, expected_email="", user_alias=""):
         import msal
         import uuid
-        tenant, client = str(uuid.UUID(tenant)), str(uuid.UUID(client))
-        self.app = msal.PublicClientApplication(client, authority='https://login.microsoftonline.com/'+tenant)
+        try:
+            tenant = str(uuid.UUID(tenant.strip()))
+        except (ValueError, AttributeError):
+            raise ValueError('Invalid tenant_id in microsoft_sync.json.') from None
+        try:
+            client = str(uuid.UUID(client.strip()))
+        except (ValueError, AttributeError):
+            raise ValueError('Invalid client_id in microsoft_sync.json.') from None
         self.tenant = tenant
+        self.user_alias = user_alias
         self.expected_email = expected_email.strip().casefold()
+        if not self.expected_email:
+            raise ValueError('Set expected_email before connecting Microsoft 365.')
+        from token_cache import make_cache
+        cache = make_cache(tenant, client, self.expected_email)
+        self.app = msal.PublicClientApplication(client, authority='https://login.microsoftonline.com/'+tenant, token_cache=cache)
         self.account = None
         self.last_path = None
         self.last_folders = []
         self.scopes = ['Contacts.Read']
     def token(self, interactive=False):
+        if self.account is None and self.expected_email:
+            accounts = self.app.get_accounts(username=self.expected_email)
+            if len(accounts) == 1:
+                self.account = accounts[0]
         result = self.app.acquire_token_silent(self.scopes, account=self.account) if self.account else None
         if not (result and result.get('access_token')) and interactive:
-            result = self.app.acquire_token_interactive(scopes=self.scopes, prompt='select_account', timeout=180)
+            result = self.app.acquire_token_interactive(scopes=self.scopes, login_hint=self.expected_email, timeout=180)
             if result.get('access_token'):
                 claims = result.get('id_token_claims', {})
                 username = claims.get('preferred_username')
@@ -80,6 +97,6 @@ class Graph:
         profile, account = self.account['home_account_id'], self.account['username']
         # Only replace the last complete snapshot after every page has succeeded.
         from contact_storage import save_microsoft
-        self.last_path = save_microsoft(self.tenant, profile, account, list(raw.values()), folders)
+        self.last_path = save_microsoft(self.tenant, profile, account, list(raw.values()), folders, getattr(self,'user_alias',''))
         self.last_folders = folders
         return contacts, profile, account
