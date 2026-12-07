@@ -127,7 +127,7 @@ class WindowTests(unittest.TestCase):
         with patch.object(cm,'runtime_config',return_value=({'user_alias':alias},'')):
             a.refresh(); self.pump()
         self.assertEqual(a.title.cget('text'),alias+' | Contacts')
-        self.assertIn(alias+' | Speed Dial',a.toggle_button.cget('text'))
+        self.assertEqual(alias+' | Speed Dial',a.dock_label.cget('text'))
         for button in (a.clear_search,a.dock_clear_search):
             self.assertEqual(int(button.cget('bd')),0)
             self.assertEqual(int(button.cget('highlightthickness')),0)
@@ -187,8 +187,8 @@ class WindowTests(unittest.TestCase):
         self.pump(.4)
         self.assertFalse(a.dock_panel.winfo_ismapped())
         right,bottom=a.workarea()
-        self.assertLessEqual(abs(a.dock.winfo_rooty()+a.dock.winfo_height()-(bottom-8)),3)
-        self.assertLessEqual(abs(a.dock.winfo_rootx()+a.dock.winfo_width()-(right-8)),3)
+        self.assertLessEqual(abs(a.dock.winfo_rooty()+a.dock.winfo_height()-bottom),3)
+        self.assertLessEqual(abs(a.dock.winfo_rootx()+a.dock.winfo_width()-right),3)
 
     def test_keypad(self):
         a=self.app; r=self.root
@@ -452,6 +452,58 @@ class WindowTests(unittest.TestCase):
         a.toggle_dock_contact(a.contacts[0]); self.pump()
         check_menu(a.inner.winfo_children()[2],5,5,a.dock,['3105550101'])
         self.assertEqual(a.modal,0)
+
+    def test_full_width_search_bar(self):
+        a=self.app; r=self.root
+        a.raw_contacts=[{'id':str(i),'name':name,'company':'','phones':phones,'email':'','source':'demo'} for i,name,phones in [(1,'Zoe Smith',['3105550100']),(2,'Alice Jones',['3105550101','3105550102']),(3,'Ben Brown',['3105550103']),(4,'Daniel Example',['3105550104'])]]
+        a.prefs.change(lambda:a.prefs.groups.__setitem__('Favorites',[]))
+        a.apply_preferences()
+        for c in a.contacts:
+            if c['id']!='4' and not a.is_in_group('Favorites',c['id']): a.add_group('Favorites',c)
+        a.collapse(); self.pump(.4)
+        right,bottom=a.workarea()
+        self.assertEqual(a.dock.winfo_rootx(),0)
+        self.assertEqual(a.dock.winfo_width(),right)
+        self.assertEqual(a.dock.winfo_rooty()+a.dock.winfo_height(),bottom)
+        self.assertTrue(a.dock_entry.winfo_ismapped()); self.assertFalse(a.dock_panel.winfo_ismapped())
+        self.assertTrue(a.open_button.winfo_ismapped()); self.assertTrue(a.toggle_button.winfo_ismapped()); self.assertTrue(a.hide_button.winfo_ismapped())
+        self.assertTrue(a.bar_cards); self.assertEqual(a.bar_cards[0].contact_id,'2')
+        a.dock_entry.event_generate('<Button-1>',x=5,y=5); self.pump(.05)
+        for char in 'Daniel':
+            a.dock_entry.event_generate('<KeyPress>',keysym=char,state=1 if char.isupper() else 0); self.pump(.02)
+        self.assertEqual(a.dock_query.get(),'Daniel'); self.assertFalse(a.expanded)
+        self.assertEqual([w.contact_id for w in a.bar_cards],['4'])
+        with patch.object(a,'call') as call:
+            a.bar_cards[0].winfo_children()[0].winfo_children()[0].event_generate('<Button-1>'); self.pump(.05)
+            self.assertEqual(call.call_args.args[0]['id'],'4'); self.assertIs(call.call_args.args[1],a.dock)
+            a.dock_query.set('3105550104'); a.dock_entry.event_generate('<Return>'); self.pump(.05)
+            self.assertEqual(call.call_args.args[0]['phones'],['3105550104'])
+        a.dock_clear_search.invoke(); self.pump(.1)
+        self.assertEqual(a.bar_cards[0].contact_id,'2')
+        a.bar_cards[0].winfo_children()[0].winfo_children()[0].event_generate('<Button-1>'); self.pump(.35)
+        self.assertTrue(a.expanded); self.assertTrue(a.dock_panel.winfo_ismapped()); self.assertTrue(a.dock_entry.winfo_ismapped())
+        self.assertIn('2',a.expanded_dock_contacts); self.assertEqual(len(a.inner.winfo_children()),5)
+        self.assertEqual(a.dock.winfo_rooty()+a.dock.winfo_height(),bottom)
+        a.dock_query.set('Alice'); self.pump(.1)
+        a.toggle_button.invoke(); self.pump(.35)
+        self.assertFalse(a.expanded); self.assertEqual(a.dock_query.get(),'Alice')
+        a.dock_entry.event_generate('<Escape>'); self.pump(.1)
+        self.assertEqual(a.search_text(a.dock_query),''); self.assertEqual(a.bar_cards[0].contact_id,'2')
+        a.open_button.invoke(); self.pump(.25); self.assertEqual(r.state(),'normal')
+        a.close_main(); self.pump(.25); self.assertEqual(r.state(),'iconic')
+        a.hide_button.invoke(); self.pump(.25); self.assertFalse(a.dock.winfo_ismapped())
+        r.deiconify(); self.pump(.5); self.assertTrue(a.dock.winfo_ismapped())
+
+    def test_hide_bar_until_manager_reopened(self):
+        a=self.app; r=self.root
+        a.dock_entry.focus_force(); self.pump(.05)
+        a.hide_button.invoke(); r.focus_force(); self.pump(.55)
+        self.assertTrue(a.dock_hidden); self.assertFalse(a.dock.winfo_ismapped())
+        other=tk.Toplevel(r); other.geometry('200x150+20+20'); other.focus_force(); self.pump(.25)
+        self.assertTrue(a.dock_hidden); self.assertTrue(a.dock_restore_armed)
+        r.focus_force(); self.pump(.35)
+        self.assertFalse(a.dock_hidden); self.assertTrue(a.dock.winfo_ismapped())
+        other.destroy()
 
     def test_native_resize_does_not_rebuild_contacts(self):
         a=self.app; r=self.root
