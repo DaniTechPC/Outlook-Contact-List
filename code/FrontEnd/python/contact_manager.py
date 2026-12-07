@@ -84,7 +84,7 @@ class App:
 
     def __init__(self, root):
         self.root=root; self.contacts=[]; self.raw_contacts=[]; self.demo=True; self.graph=None; self.busy=False; self.profile='demo'; self.messages=queue.Queue(); self.expanded=False; self.dock_hidden=False; self.main_hidden=False; self.modal=0; self.group='All Contacts'; self.sync_detail=''; self.toast_job=None; self.last_click=False; self.closing=False; self.hover_action_row=None
-        self.expanded_contacts=set(); self.expanded_dock_contacts=set(); self.expanded_sidebar_contacts=set(); self.sidebar_signature=None; self.dock_suppressed=False; self.number_rows={}; self.dock_layout_jobs=[]; self.dock_layout_generation=0; self.dock_hide_generation=0; self.dock_restore_armed=False; self.dock_hide_guard=False
+        self.expanded_contacts=set(); self.expanded_dock_contacts=set(); self.expanded_sidebar_contacts=set(); self.sidebar_signature=None; self.dock_suppressed=False; self.dock_search_auto_open=False; self.number_rows={}; self.dock_layout_jobs=[]; self.dock_layout_generation=0; self.dock_hide_generation=0; self.dock_restore_armed=False; self.dock_hide_guard=False
         self.sort_key="name"; self.sort_reverse=False; self.hover_overlay=None; self.hover_row=None; self.hover_original_tags=(); self.hover_leave_job=None
         self.prefs=Preferences(); self.prefs.select('demo')
         self.cfg,self.config_error=runtime_config()
@@ -174,23 +174,18 @@ class App:
         self.open_button.pack(side='right',fill='y',padx=3)
         self.toggle_button=self.flat_button(controls,'▴',self.toggle_dock,bg=GREEN,hover=ACCENT,size=20,width=2,padx=4,pady=5)
         self.toggle_button.pack(side='right',fill='y')
-        search_section=tk.Frame(self.dock_header,bg=GREEN); search_section.pack(side='left',fill='y',padx=(0,8))
+        search_section=tk.Frame(self.dock_header,bg=GREEN); search_section.pack(side='left',fill='both',expand=True)
         self.dock_label=tk.Label(search_section,text=self.alias+' | Speed Dial',bg=GREEN,fg=WHITE,font=(FONT,9,'bold'),anchor='w')
         self.dock_label.pack(fill='x',padx=3)
-        self.dock_query=tk.StringVar(); self.dock_query.trace_add('write',lambda *_:self.render_dock())
+        self.dock_query=tk.StringVar(); self.dock_query.trace_add('write',self.dock_query_changed)
         dock_search=tk.Frame(search_section,bg=PANEL,bd=0,highlightthickness=0); dock_search.pack(fill='both',expand=True)
-        self.dock_entry=tk.Entry(dock_search,textvariable=self.dock_query,width=25,font=(FONT,12,'bold'),bg=PANEL,fg=WHITE,insertbackground=WHITE,relief='flat',bd=0,highlightthickness=0,selectbackground=ACCENT,selectforeground=WHITE)
+        self.dock_entry=tk.Entry(dock_search,textvariable=self.dock_query,width=1,font=(FONT,12,'bold'),bg=PANEL,fg=WHITE,insertbackground=WHITE,relief='flat',bd=0,highlightthickness=0,selectbackground=ACCENT,selectforeground=WHITE)
         self.dock_entry.pack(fill='both',expand=True,padx=(8,34),ipady=6)
         self.dock_clear_search=self.search_clear_button(dock_search,self.dock_entry,self.dock_query)
         self.placeholder(self.dock_entry,self.dock_query)
         self.dock_entry.bind('<Button-1>',self.focus_dock_search,add='+')
         self.dock_entry.bind('<Return>',self.dock_submit)
         self.dock_entry.bind('<KP_Enter>',self.dock_submit)
-        self.bar_items=[]; self.bar_query=''; self.bar_signature=None; self.bar_cards=[]
-        self.bar_results=tk.Frame(self.dock_header,bg=GREEN,width=1,height=1)
-        self.bar_results.pack(side='left',fill='both',expand=True)
-        self.bar_results.pack_propagate(False)
-        self.bar_results.bind('<Configure>',lambda e:self.render_bar(e.width))
         self.dock_panel=tk.Frame(self.dock_body,bg=GREEN,padx=9,pady=5)
         self.dock_title_button=tk.Label(self.dock_panel,text='Favorites',bg=GREEN,fg=WHITE,font=(FONT,11,'bold'),anchor='w')
         self.dock_title_button.pack(fill='x',pady=(0,4))
@@ -210,7 +205,6 @@ class App:
         self.dock_row_height=max(self.dock_name_font.metrics('linespace')+self.dock_phone_font.metrics('linespace')+1,probe.winfo_reqheight())+8
         probe.destroy()
         self.dock_row_gap=2
-        self.bar_results.configure(height=self.dock_row_height)
         self.canvas=tk.Canvas(panel,bg=GREEN,highlightthickness=0,height=5*(self.dock_row_height+self.dock_row_gap),width=330); self.canvas.pack(side='left',fill='both',expand=True)
         self.dock_scroll=ttk.Scrollbar(panel,orient='vertical',style='Dark.Vertical.TScrollbar',takefocus=False,command=self.canvas.yview); self.dock_scroll.pack(side='right',fill='y'); self.canvas.configure(yscrollcommand=self.dock_scroll.set)
         self.inner=tk.Frame(self.canvas,bg=GREEN)
@@ -1065,72 +1059,45 @@ class App:
         else: self.expanded_sidebar_contacts.add(cid)
         self.render_sidebar()
 
+    def dock_query_changed(self,*_):
+        # Expand only on actual query edits, not a background sync or favorite
+        # refresh. Keep the current entry focus while the panel opens above it.
+        if not hasattr(self,'inner') or self.closing: return
+        q=self.search_text(self.dock_query).strip()
+        relayout=False
+        if q and not self.expanded and not self.dock_hidden and not self.dock_suppressed:
+            self.expanded=True
+            self.dock_search_auto_open=True
+            relayout=True
+        elif not q and self.dock_search_auto_open:
+            self.expanded=False
+            self.dock_search_auto_open=False
+            self.expanded_dock_contacts.clear()
+            relayout=True
+        self.render_dock()
+        if relayout: self.layout_dock()
+
     def render_dock(self):
         if not hasattr(self,'inner'): return
         q=self.search_text(self.dock_query).strip()
         items=sorted((c for c in self.contacts if matches(c,q)),key=self.dock_sort_key) if q else self.favorite_contacts()
-        self.bar_items=items; self.bar_query=q
         self.dock_title_button.configure(text=f'{"Search results" if q else "Favorites"}  •  {len(items)} contacts')
-        self.render_bar()
         self.render_speed_rows(self.inner,items,self.expanded_dock_contacts,self.toggle_dock_contact,self.dock,GREEN,q,wide=True)
         self.canvas.yview_moveto(0)
         self.render_sidebar()
 
-    def render_bar(self,width=None):
-        if not hasattr(self,'dock_row_height') or self.closing:return
-        width=self.bar_results.winfo_width() if width is None else width
-        # Fit whole cards only. On narrower displays, the arrow still exposes
-        # all matches. No manager window resize binding is involved.
-        card_width=max(225,self.dock_name_font.measure('MMMMMMMMMM')+65)
-        count=max(0,width//(card_width+4))
-        if len(self.bar_items)>count:
-            count=max(0,(width-44)//(card_width+4))
-        if count==0 and width>=170 and self.bar_items:
-            card_width=width-(44 if len(self.bar_items)>1 else 4)-4
-            if card_width>=120: count=1
-        visible=self.bar_items[:count]
-        fav=set(self.favorites())
-        signature=(card_width,self.bar_query,len(self.bar_items),visible,tuple(sorted(fav)))
-        if signature==self.bar_signature:return
-        self.bar_signature=signature
-        for child in self.bar_results.winfo_children(): child.destroy()
-        self.bar_cards=[]
-        if visible:
-            self.render_speed_rows(self.bar_results,visible,set(),self.open_bar_contact,self.dock,GREEN,self.bar_query,limit=len(visible),compact_width=card_width)
-            self.bar_cards=list(self.bar_results.winfo_children())
-        if not self.bar_items:
-            tk.Label(self.bar_results,text='No matches' if self.bar_query else 'Favorites will appear here',bg=GREEN,fg=MUTED,font=(FONT,10,'bold'),anchor='w').pack(side='left',fill='both',expand=True,padx=5)
-        elif len(self.bar_items)>len(visible):
-            more=self.flat_button(self.bar_results,f'+{len(self.bar_items)-len(visible)}',self.expand_dock,bg=GREEN,hover=ACCENT,size=10,padx=3,pady=2)
-            more.pack(side='left',fill='y',padx=(2,0))
-
-    def open_bar_contact(self,c):
-        # A multi-number card opens its existing labeled number rows, never
-        # silently chooses an arbitrary line.
-        self.expanded_dock_contacts.add(c['id'])
-        self.render_dock()
-        self.expand_dock()
-        def reveal():
-            if self.closing or not self.expanded:return
-            row=next((w for w in self.inner.winfo_children() if getattr(w,'contact_id',None)==c['id']),None)
-            if row is not None:
-                self.canvas.yview_moveto(row.winfo_y()/max(1,self.inner.winfo_height()))
-        self.root.after_idle(reveal)
-
-    def render_speed_rows(self,inner,items,expanded,toggle,parent,background,q='',limit=150,compact_width=None,wide=False):
+    def render_speed_rows(self,inner,items,expanded,toggle,parent,background,q='',limit=150,wide=False):
         for w in inner.winfo_children(): w.destroy()
         fav=set(self.favorites())
         for i,c in enumerate(items[:limit]):
             rowbg=ROW if i%2==0 else ALT
             row=tk.Frame(inner,bg=rowbg,padx=8,pady=4,height=self.dock_row_height)
             row.contact_id=c['id']
-            if compact_width:
-                row.configure(width=compact_width); row.pack(side='left',padx=(0,4))
-            else: row.pack(fill='x',pady=(0,self.dock_row_gap))
+            row.pack(fill='x',pady=(0,self.dock_row_gap))
             row.pack_propagate(False)
             info=tk.Frame(row,bg=rowbg,cursor='hand2')
             multi=len(c['phones'])>1; opened=c['id'] in expanded; prefix='' 
-            text_width=max(75,compact_width-76) if compact_width else (480 if wide else 230)
+            text_width=480 if wide else 230
             top=tk.Label(info,text=self.dock_fit(prefix+(c.get('quick_name') or c['name']),self.dock_name_font,text_width),fg=WHITE,bg=rowbg,font=self.dock_name_font,anchor='w',bd=0,pady=0,highlightthickness=0,justify='left',cursor='hand2')
             if multi: top.configure(image=self.dock_arrows[opened],compound='left',text=' '+self.dock_fit(c.get('quick_name') or c['name'],self.dock_name_font,text_width-25))
             if wide: top.pack(side='left',fill='y',padx=(0,16))
@@ -1140,12 +1107,12 @@ class App:
             else: sub.pack(fill='x',pady=(1,0))
             for widget in (row,info,top,sub):
                 widget.bind('<Button-3>',lambda e,c=c:self.speed_context(e,c,parent))
-                if widget is not row or compact_width: widget.bind('<Button-1>',lambda e,c=c:toggle(c) if len(c['phones'])>1 else self.call(c,parent))
+                if widget is not row: widget.bind('<Button-1>',lambda e,c=c:toggle(c) if len(c['phones'])>1 else self.call(c,parent))
             member=bool(fav.intersection(c.get('member_ids',(c['id'],))))
             action=self.dock_action_button(row,rowbg,c,member); action.pack(side='right',padx=(4,0))
             info.pack(side='left',fill='both',expand=True)
             self.bind_dock_row_hover(row,info,top,sub,action,rowbg,member)
-            if multi and opened and not compact_width:
+            if multi and opened:
                 for line in c['lines']:
                     number=line['number']; label=' / '.join(line['labels']) or 'Phone'
                     b=self.flat_button(inner,'    '+label+'  •  '+format_phone(number),lambda c=c,n=number:self.call(dict(c,phones=[n]),parent),bg=rowbg,hover=ROW_HOVER,size=11,anchor='w',padx=7,pady=5)
@@ -1200,7 +1167,7 @@ class App:
 
     def expand_dock(self):
         if self.dock_hidden or self.dock_suppressed:return
-        self.expanded=True; self.layout_dock(); self.dock.focus_force(); self.dock_entry.focus_set()
+        self.dock_search_auto_open=False; self.expanded=True; self.layout_dock(); self.dock.focus_force(); self.dock_entry.focus_set()
 
     def focus_dock_search(self,event=None):
         self.dock_entry.focus_force()
@@ -1211,6 +1178,7 @@ class App:
         return 'break'
 
     def collapse(self,reset=True):
+        self.dock_search_auto_open=False
         self.expanded=False
         if reset:
             had_open=bool(self.expanded_dock_contacts)
@@ -1260,7 +1228,12 @@ class App:
         if e.widget is self.root and self.dock_hidden and self.dock_restore_armed and not self.dock_hide_guard and self.root.state() in ('normal','zoomed'): self.unhide_dock()
 
     def inside_app_click(self,e):
-        if self.expanded and not self.modal and e.widget.winfo_toplevel()!=self.dock: self.collapse()
+        if not self.expanded or self.modal:return
+        # A row click may rebuild and destroy its own widget before the
+        # global binding runs. Tk then supplies the original widget path.
+        path=str(e.widget); dock_path=str(self.dock)
+        if path==dock_path or path.startswith(dock_path+'.'):return
+        self.collapse()
 
     def focus_out(self,e):
         self.root.after(120,self.check_focus)
