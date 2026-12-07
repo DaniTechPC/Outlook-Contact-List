@@ -18,6 +18,48 @@ class Response:
 
 
 class BackendTests(unittest.TestCase):
+    def test_display_grouping(self):
+        from contact_grouping import merge_contacts, phone_key
+        from graph_client import normalize
+        import copy
+        records=[dict(normalize({'id':'m','displayName':'Alex Smith','givenName':'Alex','surname':'Smith','homePhones':['+13105550100'],'businessPhones':['3105550101']}),source='microsoft'),
+                 {'id':'p','name':'alex smith (Home)','company':'','phones':['(310) 555-0100'],'email':'','source':'phone'},
+                 {'id':'g','name':'Alex Smith - Mobile','company':'','phones':['3105550102'],'email':'','source':'google'},
+                 {'id':'other','name':'Alex Smyth','company':'','phones':['3105550100'],'email':'','source':'google'}]
+        original=copy.deepcopy(records); merged=merge_contacts(records)
+        self.assertEqual(len(merged),2); c=merged[0]
+        self.assertEqual(set(c['member_ids']),{'m','p','g'}); self.assertEqual(len(c['phones']),3)
+        self.assertEqual({label for line in c['lines'] for label in line['labels']},{'Home','Business','Mobile'})
+        self.assertEqual(records,original)
+        self.assertEqual(len(merge_contacts(records,{'m','p','g'})),4)
+        self.assertEqual(phone_key('+1 (310) 555-0100'),phone_key('3105550100'))
+        self.assertNotEqual(phone_key('3105550100 ext 4'),phone_key('3105550100 ext 5'))
+        self.assertNotEqual(phone_key('5550100'),phone_key('3105550100'))
+        self.assertNotEqual(phone_key('+44 3105550100'),phone_key('3105550100'))
+        single=merge_contacts([records[0],records[1]])[0]
+        self.assertEqual(len(single['phones']),2)
+        self.assertEqual(len(merge_contacts([records[1],dict(records[1],id='duplicate')])[0]['phones']),1)
+
+    def test_labeled_names_and_single_name_duplicates(self):
+        from contact_grouping import merge_contacts
+        def record(i,name,phone,quick=''):
+            return {'id':i,'name':name,'quick_name':quick,'company':'','email':'','phones':[phone],'source':'phone'}
+        records=[record('1','Ben Randall (Business Line)','+13105550100','Ben Randall (Business Line)'),
+                 record('2','Ben Randall (Cell)','3105550101'),
+                 record('3','BEN RANDALL - Work Phone','3105550100'),
+                 record('4','Ben Randall [Home Number]','3105550102'),
+                 record('5','Ben Randall (Computer Repair)','3105550103','Ben Randall'),
+                 record('6','Daniel','3105550104'),record('7','Daniel','+13105550104'),
+                 record('8','Daniel','3105550105'),record('9','Daniel (Selling Gaming Computer)','3105550106')]
+        merged=merge_contacts(records)
+        ben=next(c for c in merged if c['name'].casefold()=='ben randall')
+        self.assertEqual(set(ben['member_ids']),{'1','2','3','4'})
+        self.assertEqual(len(ben['phones']),3)
+        self.assertEqual({label for line in ben['lines'] for label in line['labels']},{'Business','Mobile','Home'})
+        self.assertEqual(len(merged),5)
+        self.assertTrue(any(set(c['member_ids'])=={'6','7'} for c in merged))
+        self.assertEqual(len(merge_contacts(records,{'1','2','3','4'})),8)
+
     def test_graph_snapshot(self):
         graph = Graph.__new__(Graph)
         graph.tenant = 'test-tenant'

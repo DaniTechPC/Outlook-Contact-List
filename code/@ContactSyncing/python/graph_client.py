@@ -5,7 +5,11 @@ BASE = 'https://graph.microsoft.com/v1.0'
 
 def normalize(raw):
     phones = [*(raw.get('businessPhones') or []), raw.get('mobilePhone'), *(raw.get('homePhones') or [])]
-    return {'id': raw['id'], 'name': raw.get('displayName') or '(Unnamed contact)',
+    labels = {}
+    for label, values in [('Business', raw.get('businessPhones') or []), ('Mobile', [raw.get('mobilePhone')]), ('Home', raw.get('homePhones') or [])]:
+        for phone in values:
+            if phone: labels.setdefault(phone, []).append(label)
+    return {'phone_labels': labels, 'id': raw['id'], 'name': raw.get('displayName') or '(Unnamed contact)',
             'quick_name': ' '.join(filter(None,(raw.get('givenName'),raw.get('surname')))),
             'company': raw.get('companyName') or '', 'phones': list(dict.fromkeys(p for p in phones if p)),
             'email': ', '.join(e.get('address','') for e in (raw.get('emailAddresses') or []) if e.get('address'))}

@@ -18,6 +18,10 @@ class WindowTests(unittest.TestCase):
             {'id':'5','name':'Susan Taylor','company':'Other','phones':['310-555-0105'],'email':'','source':'demo'}],True,'demo',None,{},[]))
         for p in (self.p1,self.p2,self.p3): p.start();self.addCleanup(p.stop)
         self.app=cm.App(self.root);self.pump()
+        # Some window managers maximize newly mapped windows by policy.
+        if sys.platform.startswith('linux'): self.root.attributes('-zoomed',False)
+        else: self.root.state('normal')
+        self.root.geometry('1180x780+20+20'); self.pump(.3)
     def pump(self,seconds=.22):
         end=time.monotonic()+seconds
         while time.monotonic()<end:self.root.update();time.sleep(.01)
@@ -32,7 +36,7 @@ class WindowTests(unittest.TestCase):
             a.collapse();self.pump();self.assertFalse(a.dock_panel.winfo_ismapped())
         a.close_main();self.pump();self.assertEqual(r.state(),'iconic');self.assertTrue(a.dock.winfo_ismapped())
         a.hide_dock();self.pump();self.assertEqual(a.dock.state(),'withdrawn')
-        r.deiconify();self.pump(.65);self.assertEqual(r.state(),'iconic');self.assertTrue(a.dock.winfo_ismapped())
+        r.deiconify();self.pump(.65);self.assertEqual(r.state(),'normal');self.assertTrue(a.dock.winfo_ismapped())
         a.show();self.pump();self.assertEqual(r.state(),'normal')
         a.toggle_dock();self.pump();a.show();self.pump();self.assertFalse(a.expanded)
         self.assertEqual(len([w for w in r.winfo_children() if isinstance(w,tk.Toplevel)]),1)
@@ -158,6 +162,296 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(len(a.inner.winfo_children()),1)
         a.dock_clear_search.invoke(); self.pump()
         self.assertEqual(len(a.inner.winfo_children()),6)
+
+    def test_grouped_contacts_and_dock_anchor(self):
+        a=self.app
+        a.raw_contacts=[{'id':i,'name':name,'company':'','phones':[phone],'email':'','source':'demo'} for i,name,phone in [('a','Alex Smith','3105550100'),('b','Alex Smith (Business Line)','+13105550100'),('c','Alex Smith (Cell)','3105550101')]]
+        a.prefs.add('Favorites','b'); a.apply_preferences(); self.pump()
+        self.assertEqual(len(a.contacts),1); c=a.contacts[0]
+        self.assertEqual(len(c['phones']),2); self.assertTrue(a.is_in_group('Favorites',c['id']))
+        self.assertEqual(len(a.tree.get_children()),1)
+        a.expanded_contacts.add(c['id']); a.render(); self.assertEqual(len(a.tree.get_children()),3)
+        child=next(iter(a.number_rows)); a.tree.selection_set(child); self.assertEqual(len(a.selected()['phones']),1)
+        a.query.set('5550101'); self.assertEqual(len(a.tree.get_children()),3); a.query.set('')
+        a.toggle_dock(); self.pump(); self.assertEqual(len(a.inner.winfo_children()),1)
+        a.toggle_dock_contact(c); self.pump(); self.assertEqual(len(a.inner.winfo_children()),3)
+        with patch.object(a,'confirm',return_value=True): a.remove_group('Favorites',c)
+        self.assertFalse(a.is_in_group('Favorites',c['id']))
+        a.set_separate(c,True); self.assertEqual(len(a.contacts),3)
+        for item in list(a.contacts): a.set_separate(item,False)
+        self.assertEqual(len(a.contacts),1)
+        a.collapse(); self.pump(.3)
+        # Repeated transitions before layout callbacks have settled.
+        for _ in range(8):
+            a.toggle_dock(); a.collapse()
+        self.pump(.4)
+        self.assertFalse(a.dock_panel.winfo_ismapped())
+        right,bottom=a.workarea()
+        self.assertLessEqual(abs(a.dock.winfo_rooty()+a.dock.winfo_height()-(bottom-8)),3)
+        self.assertLessEqual(abs(a.dock.winfo_rootx()+a.dock.winfo_width()-(right-8)),3)
+
+    def test_keypad(self):
+        a=self.app; r=self.root
+        self.assertTrue(a.keypad_panel.winfo_ismapped())
+        self.assertFalse(hasattr(a,'keypad_button'))
+        self.assertLess(a.keypad_panel.winfo_rootx(),a.tree.winfo_rootx())
+        self.assertLessEqual(a.keypad_call.winfo_rooty()+a.keypad_call.winfo_height(),a.keypad_panel.winfo_rooty()+a.keypad_panel.winfo_height())
+        with patch.object(a,'call') as call:
+            a.keypad_keys['1'].invoke(); a.keypad_keys['2'].invoke(); a.keypad_keys['⌫'].invoke()
+            self.assertEqual(a.keypad_entry.get(),'1')
+            a.keypad_call.invoke(); call.assert_not_called()
+            a.keypad_clear.invoke(); self.assertEqual(a.keypad_entry.get(),'')
+            a.keypad_entry.insert(0,'+1 (310) 555-0101'); a.keypad_call.invoke()
+            call.assert_called_once_with({'name':'+1 (310) 555-0101','phones':['+1 (310) 555-0101']},r)
+        self.assertEqual(len([w for w in r.winfo_children() if isinstance(w,tk.Toplevel)]),1)
+
+    def test_speed_dial_enter_and_larger_icons(self):
+        a=self.app; a.toggle_dock(); self.pump()
+        with patch.object(a,'call') as call:
+            for text in ('Andrew Smith','310555','+1310555','555-0101','+0 123456789','3105550101 ext 4'):
+                a.dock_query.set(text); a.dock_entry.event_generate('<Return>'); self.pump(.03)
+            call.assert_not_called()
+            for text in ('3105550101','+1 (310) 555-0101','13105550101','+44 20 7946 0958'):
+                a.dock_query.set(text); a.dock_entry.event_generate('<Return>'); self.pump(.03)
+                call.assert_called_with({'name':text,'phones':[text]},a.dock)
+            self.assertEqual(call.call_count,4)
+        a.dock_query.set('Susan'); self.pump()
+        button=a.inner.winfo_children()[0].winfo_children()[1]
+        self.assertGreaterEqual(int(str(a.style.lookup(button.cget('style'),'font')).split()[-2]),20)
+        self.assertGreaterEqual(a.dock_arrows[False].width(),18)
+        self.assertGreaterEqual(int(a.hover_overlay.cget('font').split()[-2]),20)
+
+    def test_sidebar_favorites_and_alignment(self):
+        a=self.app
+        a.raw_contacts=[{'id':i,'name':n,'company':'Example','phones':ps,'email':'','source':'demo'} for i,n,ps in [('1','Zoe Smith',['3105550100']),('5','Alice Jones',['3105550101','3105550102'])]]
+        a.apply_preferences(); self.pump()
+        self.assertEqual(str(a.tree.column('name','anchor')),'w')
+        self.assertEqual(str(a.tree.heading('name','anchor')),'w')
+        for column in ('company','phone'):
+            self.assertEqual(str(a.tree.column(column,'anchor')),'center')
+            self.assertEqual(str(a.tree.heading(column,'anchor')),'center')
+        for c in a.contacts:
+            if not a.is_in_group('Favorites',c['id']): a.add_group('Favorites',c)
+        self.pump()
+        self.assertEqual(a.keypad_panel.winfo_width(),370)
+        self.assertGreaterEqual(a.sidebar_canvas.winfo_height(),a.dock_row_height)
+        self.assertEqual(len(a.sidebar_inner.winfo_children()),2)
+        first=a.sidebar_inner.winfo_children()[0]
+        self.assertIn('Alice Jones',first.winfo_children()[0].winfo_children()[0].cget('text'))
+        a.toggle_sidebar_contact(a.contacts[0]); self.pump()
+        self.assertEqual(len(a.sidebar_inner.winfo_children()),4)
+        with patch.object(a,'call') as call:
+            a.sidebar_inner.winfo_children()[1].invoke()
+            self.assertEqual(call.call_args.args[0]['phones'],['3105550101'])
+            self.assertIs(call.call_args.args[1],self.root)
+        with patch.object(a,'confirm',return_value=True): a.remove_group('Favorites',a.contacts[0])
+        self.pump(); self.assertEqual(len(a.sidebar_inner.winfo_children()),1)
+        self.assertEqual(len(a.inner.winfo_children()),1)
+        row=a.sidebar_inner.winfo_children()[0]; a.dock_query.set('Zoe'); self.pump()
+        self.assertIs(row,a.sidebar_inner.winfo_children()[0])
+        self.assertEqual(a.dock_name_font.cget('size'),12)
+        self.assertEqual(a.dock_phone_font.cget('size'),10)
+
+    def test_maximized_dock_visibility(self):
+        a=self.app; r=self.root
+        a.toggle_dock(); self.pump()
+        if sys.platform.startswith('linux'): r.attributes('-zoomed',True)
+        else: r.state('zoomed')
+        r.focus_force(); self.pump(.5)
+        self.assertTrue(a.manager_maximized())
+        self.assertTrue(a.dock_suppressed); self.assertFalse(a.dock.winfo_ismapped()); self.assertFalse(a.expanded)
+        # Focus another top-level, then return to the active manager.
+        other=tk.Toplevel(r); other.geometry('200x150+20+20'); other.focus_force(); self.pump(.4)
+        self.assertFalse(a.dock_suppressed); self.assertTrue(a.dock.winfo_ismapped())
+        r.focus_force(); self.pump(.4); self.assertTrue(a.dock_suppressed)
+        other.destroy()
+        if sys.platform.startswith('linux'): r.attributes('-zoomed',False)
+        else: r.state('normal')
+        self.pump(.5); self.assertFalse(a.dock_suppressed); self.assertTrue(a.dock.winfo_ismapped())
+        a.hide_dock(); self.pump()
+        with patch.object(a,'manager_maximized',return_value=True), patch.object(a,'manager_foreground',return_value=True): a.update_dock_visibility()
+        a.update_dock_visibility(); self.assertTrue(a.dock_hidden); self.assertFalse(a.dock.winfo_ismapped())
+
+    def test_type_to_search(self):
+        a=self.app; r=self.root
+        a.tree.focus_force(); self.pump(.05)
+        a.tree.event_generate('<KeyPress>',keysym='S'); self.pump(.08)
+        self.assertIs(r.focus_get(),a.entry)
+        self.assertEqual(a.query.get(),'S')
+        a.entry.event_generate('<KeyPress>',keysym='u'); self.pump(.08)
+        self.assertEqual(a.query.get(),'Su')
+        self.assertEqual(a.tree.get_children(),('5',))
+        a.call_button.focus_force(); self.pump(.05)
+        a.call_button.event_generate('<KeyPress>',keysym='s'); self.pump(.08)
+        self.assertEqual(a.query.get(),'Sus')
+        self.assertIs(r.focus_get(),a.entry)
+        # Typing in the keypad, dock, or a modal edit field must never redirect.
+        a.keypad_entry.focus_force(); a.keypad_focus(); self.pump(.05)
+        a.keypad_entry.event_generate('<KeyPress>',keysym='3'); self.pump(.05)
+        self.assertEqual(a.keypad_entry.get(),'3'); self.assertEqual(a.query.get(),'Sus')
+        a.tree.focus_force(); self.pump(.05)
+        a.tree.event_generate('<KeyPress>',keysym='a',state=4); self.pump(.05)
+        self.assertEqual(a.query.get(),'Sus')
+        a.toggle_dock(); self.pump()
+        a.dock_entry.event_generate('<KeyPress>',keysym='A'); self.pump(.05)
+        self.assertEqual(a.dock_query.get(),'A'); self.assertEqual(a.query.get(),'Sus')
+        a.collapse(); self.pump()
+        dialog=tk.Toplevel(r); field=tk.Entry(dialog); field.pack(); self.pump(.05)
+        field.focus_force(); self.pump(.05)
+        field.event_generate('<KeyPress>',keysym='x'); self.pump(.05)
+        self.assertEqual(field.get(),'x'); self.assertEqual(a.query.get(),'Sus'); dialog.destroy()
+
+    def test_type_to_search_after_actual_clicks(self):
+        a=self.app; r=self.root
+        def key(keysym,state=0):
+            target=r.focus_get()
+            self.assertIsNotNone(target)
+            target.event_generate('<KeyPress>',keysym=keysym,state=state | (1 if len(keysym)==1 and keysym.isupper() else 0))
+            self.pump(.06)
+        def click(widget,x=5,y=5):
+            widget.event_generate('<ButtonPress-1>',x=x,y=y)
+            self.pump(.03)
+            widget.event_generate('<ButtonRelease-1>',x=x,y=y)
+            self.pump(.08)
+        def start_in_keypad():
+            a.query.set(''); a.keypad_value.set('')
+            a.keypad_entry.focus_force(); a.keypad_focus(); self.pump(.06)
+            key('3'); self.assertEqual(a.keypad_value.get(),'3')
+        # Click a contact while the manual dial field was previously focused.
+        start_in_keypad()
+        x,y,w,h=a.tree.bbox('5','name'); click(a.tree,x+10,y+h//2)
+        self.assertEqual(a.tree.selection(),('5',))
+        self.assertIs(r.focus_get(),a.entry)  # before the first key, not after redirection
+        key('S'); key('u'); key('s'); key('space'); key('T')
+        self.assertIs(r.focus_get(),a.entry)
+        self.assertEqual(a.query.get(),'Sus T'); self.assertEqual(a.keypad_value.get(),'3')
+        self.assertEqual(a.tree.get_children(),('5',))
+        # A label and a blank part of the manager used to leave focus in keypad.
+        for surface in (a.info,a.status_label,a.tree,a.sidebar_canvas):
+            start_in_keypad()
+            click(surface,5, max(5,surface.winfo_height()-5))
+            self.assertIs(r.focus_get(),a.entry)
+            key('A'); key('n')
+            self.assertEqual(a.query.get(),'An'); self.assertEqual(a.keypad_value.get(),'3')
+            self.assertIs(r.focus_get(),a.entry)
+        # Recreated group tabs and sidebar rows must also get the early bindtag.
+        self.assertTrue(a.prefs.add_group('Work')); a.render_tabs(); self.pump()
+        tab=next(w for w in a.tabs_inner.winfo_children() if w.cget('text')=='Work')
+        self.assertEqual(tab.bindtags()[0],a.search_input_tag)
+        start_in_keypad(); click(tab); self.assertIs(r.focus_get(),a.entry); key('S')
+        self.assertEqual(a.query.get(),'S'); self.assertEqual(a.keypad_value.get(),'3')
+        a.select_group('All Contacts'); a.query.set(''); self.pump()
+        row=a.sidebar_inner.winfo_children()[0]
+        self.assertEqual(row.bindtags()[0],a.search_input_tag)
+        start_in_keypad(); click(row,2,2); self.assertIs(r.focus_get(),a.entry); key('A')
+        self.assertEqual(a.query.get(),'A'); self.assertEqual(a.keypad_value.get(),'3')
+        # The manual input remains an input when clicked; digit buttons also
+        # intentionally give focus back to the manual input.
+        a.keypad_value.set(''); click(a.keypad_entry); key('4')
+        self.assertEqual(a.keypad_value.get(),'4'); self.assertEqual(a.query.get(),'A')
+        a.keypad_keys['2'].invoke(); key('6')
+        self.assertEqual(a.keypad_value.get(),'426'); self.assertEqual(a.query.get(),'A')
+
+    def test_stale_focus_and_default_keyboard_route(self):
+        a=self.app; r=self.root
+        a.keypad_value.set('3105550101'); a.query.set('')
+        a.keypad_focus(); self.pump(.08)
+        # A non-input click ends the manual dialing session. Even if Windows
+        # later returns focus to the old entry, typing goes to contact search.
+        a.info.event_generate('<ButtonPress-1>',x=5,y=5); self.pump(.08)
+        self.assertIsNone(a.manager_text_target)
+        a.keypad_entry.focus_force(); self.pump(.08)
+        a.keypad_entry.event_generate('<KeyPress>',keysym='S',state=1); self.pump(.08)
+        self.assertEqual(a.query.get(),'S'); self.assertEqual(a.keypad_value.get(),'3105550101')
+        self.assertIs(r.focus_get(),a.entry)
+        # A stale dialog/menu counter cannot block a key in the main window.
+        a.query.set(''); a.tree.focus_force(); self.pump(.06)
+        a.modal=1
+        try:
+            a.tree.event_generate('<KeyPress>',keysym='a',state=0x40); self.pump(.06)
+            self.assertEqual(a.query.get(),'a')
+        finally: a.modal=0
+        # Explicitly selecting the dial field still allows normal input.
+        a.keypad_value.set(''); a.keypad_entry.event_generate('<ButtonPress-1>',x=10,y=8)
+        a.keypad_entry.focus_force(); self.pump(.06)
+        a.keypad_entry.event_generate('<KeyPress>',keysym='3'); self.pump(.06)
+        self.assertEqual(a.keypad_value.get(),'3'); self.assertEqual(a.query.get(),'a')
+        a.keypad_entry.event_generate('<Escape>'); self.pump(.06)
+        self.assertIsNone(a.manager_text_target)
+        self.assertIs(r.focus_get(),a.entry)
+        self.assertEqual(a.query.get(),''); self.assertEqual(a.keypad_value.get(),'')
+
+    def test_escape_returns_to_main_search(self):
+        a=self.app; r=self.root
+        self.assertTrue(a.prefs.add_group('Work'))
+        a.prefs.add('Work','5')
+        for target in (a.keypad_entry,a.tree,a.entry,a.call_button,a.info,a.sidebar_canvas):
+            a.keypad_value.set('3105550101')
+            a.select_group('Work'); a.query.set('Susan'); self.pump(.05)
+            target.focus_force(); self.pump(.05)
+            target.event_generate('<KeyPress-Escape>'); self.pump(.07)
+            self.assertIs(r.focus_get(),a.entry)
+            self.assertEqual(a.group,'All Contacts')
+            self.assertEqual(a.query.get(),'')
+            self.assertEqual(a.tree.get_children(),('1','5'))
+            self.assertEqual(a.keypad_value.get(),'' if target is a.keypad_entry else '3105550101')
+            a.entry.event_generate('<KeyPress>',keysym='A'); self.pump(.05)
+            self.assertEqual(a.query.get(),'A')
+        # Dial-pad button input is also a manual dialing session.
+        a.keypad_value.set(''); a.keypad_keys['2'].invoke(); self.pump(.05)
+        self.assertEqual(a.keypad_value.get(),'2')
+        self.assertIs(r.focus_get(),a.keypad_entry)
+        a.keypad_entry.event_generate('<KeyPress-Escape>'); self.pump(.07)
+        self.assertEqual(a.keypad_value.get(),'')
+        self.assertIs(r.focus_get(),a.entry)
+        a.entry.event_generate('<KeyPress>',keysym='S'); self.pump(.05)
+        self.assertEqual(a.query.get(),'S')
+        # An Escape in a manager-owned naming dialog cancels rather than saves.
+        a.select_group('Work'); a.query.set('Susan')
+        def escape_dialog():
+            field=r.focus_get()
+            if field is None or field.winfo_toplevel() is r:
+                r.after(30,escape_dialog); return
+            field.event_generate('<KeyPress-Escape>')
+        r.after(100,escape_dialog)
+        self.assertIsNone(a.prompt('New group','Name:'))
+        self.pump(.06)
+        self.assertIs(r.focus_get(),a.entry); self.assertEqual(a.group,'All Contacts')
+        self.assertEqual(a.query.get(),'')
+        # The floating dock keeps its independent Escape-to-collapse shortcut.
+        a.toggle_dock(); self.pump()
+        a.dock_entry.event_generate('<KeyPress-Escape>'); self.pump()
+        self.assertFalse(a.expanded)
+
+    def test_context_menu_calls(self):
+        a=self.app; r=self.root
+        a.raw_contacts=[{'id':i,'name':n,'company':'','phones':ps,'email':'','source':'demo'} for i,n,ps in [('1','Andrew Smith',['3105550100','3105550101']),('5','Susan Taylor',['3105550102']),('7','No Number',[])]]
+        a.apply_preferences(); self.pump()
+        def check_menu(widget,x,y,parent,phones):
+            captured=[]
+            def popup(menu,*args): captured.append(menu)
+            with patch.object(tk.Menu,'tk_popup',popup), patch.object(a,'call') as call:
+                widget.event_generate('<Button-3>',x=x,y=y); self.root.update_idletasks()
+                self.assertEqual(len(captured),1)
+                m=captured[0]; self.assertIn('Call',m.entrycget(0,'label'))
+                if phones:
+                    m.invoke(0); self.assertEqual(call.call_args.args[0]['phones'],phones); self.assertIs(call.call_args.args[1],parent)
+                else:
+                    self.assertEqual(m.entrycget(0,'state'),'disabled'); m.invoke(0); call.assert_not_called()
+            self.pump(.15)
+        for cid,phones in [('1',['3105550100','3105550101']),('5',['3105550102']),('7',[])]:
+            x,y,w,h=a.tree.bbox(cid,'name'); check_menu(a.tree,x+5,y+h//2,r,phones)
+        a.expanded_contacts.add('1'); a.render(); self.pump()
+        child=next(i for i,c in a.number_rows.items() if c['phones']==['3105550101'])
+        x,y,w,h=a.tree.bbox(child,'name'); check_menu(a.tree,x+5,y+h//2,r,['3105550101'])
+        # The sidebar and floating Speed Dial both offer the same calling action.
+        row=a.sidebar_inner.winfo_children()[0]; name=row.winfo_children()[0].winfo_children()[0]
+        check_menu(name,5,5,r,['3105550100','3105550101'])
+        a.toggle_dock(); self.pump(); row=a.inner.winfo_children()[0]; name=row.winfo_children()[0].winfo_children()[0]
+        check_menu(name,5,5,a.dock,['3105550100','3105550101'])
+        a.toggle_dock_contact(a.contacts[0]); self.pump()
+        check_menu(a.inner.winfo_children()[2],5,5,a.dock,['3105550101'])
+        self.assertEqual(a.modal,0)
 
     def test_native_resize_does_not_rebuild_contacts(self):
         a=self.app; r=self.root

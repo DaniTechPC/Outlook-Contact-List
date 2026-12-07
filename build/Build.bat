@@ -6,6 +6,12 @@ set "DEPS=%~dp0AllDependencies"
 set "VENV=%DEPS%\venv"
 set "VPY=%VENV%\Scripts\python.exe"
 set "EXE=%ROOT%\Outlook Contact List.exe"
+set "REPAIR="
+if /I "%~1"=="repair" set "REPAIR=--repair"
+if not "%~1"=="" if not defined REPAIR (
+    echo Usage: Build.bat [repair]
+    goto :failed
+)
 
 tasklist /FI "IMAGENAME eq Outlook Contact List.exe" | findstr /I /C:"Outlook Contact List.exe" >nul
 if not errorlevel 1 (
@@ -14,6 +20,16 @@ if not errorlevel 1 (
 )
 
 if not exist "%DEPS%" mkdir "%DEPS%" || goto :failed
+if defined REPAIR (
+    echo Recreating isolated build environment and PyInstaller caches...
+    for %%D in (venv pyinstaller-work pyinstaller-cache spec dist tmp) do (
+        if exist "%DEPS%\%%D" rmdir /s /q "%DEPS%\%%D"
+        if exist "%DEPS%\%%D" (
+            echo Cannot remove "%DEPS%\%%D". Close any previous build process and retry.
+            goto :failed
+        )
+    )
+)
 if not exist "%DEPS%\tmp" mkdir "%DEPS%\tmp" || goto :failed
 set "TEMP=%DEPS%\tmp"
 set "TMP=%DEPS%\tmp"
@@ -27,7 +43,7 @@ set "PYTHONHOME="
 if exist "%VPY%" (
     "%VPY%" -c "import sys, tkinter; assert sys.version_info >= (3,11)" >nul 2>&1
     if not errorlevel 1 goto :install
-    echo Existing build environment is invalid. Remove "%VENV%" and try again.
+    echo Existing build environment is invalid. Run Build.bat repair.
     goto :failed
 )
 
@@ -46,20 +62,11 @@ py -3 -m venv "%VENV%" || goto :failed
 
 :install
 echo [2/3] Installing dependencies into build\AllDependencies...
-"%VPY%" -m pip install --upgrade pip || goto :failed
-"%VPY%" -m pip install -r "%~dp0requirements.txt" || goto :failed
+"%VPY%" -m pip install --disable-pip-version-check -r "%~dp0requirements.txt" || goto :failed
 "%VPY%" "%ROOT%\code\BackEnd\python\backend_test.py" init || goto :failed
 
 echo [3/3] Building Windows executable...
-"%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed ^
- --name "Outlook Contact List" ^
- --icon "%ROOT%\code\FrontEnd\python\contacts.ico" ^
- --distpath "%DEPS%\dist" --workpath "%DEPS%\pyinstaller-work" --specpath "%DEPS%\spec" ^
- --paths "%ROOT%\code\BackEnd\python" ^
- --paths "%ROOT%\code\FrontEnd\python" ^
- --paths "%ROOT%\code\@ContactSyncing\python" ^
- --paths "%ROOT%\code\@CallForwarding\python" ^
- "%ROOT%\code\BackEnd\python\main.py" || goto :failed
+"%VPY%" "%~dp0run_packager.py" %REPAIR% || goto :failed
 if not exist "%DEPS%\dist\Outlook Contact List.exe" goto :failed
 move /Y "%DEPS%\dist\Outlook Contact List.exe" "%EXE%" >nul || goto :failed
 if not exist "%EXE%" goto :failed

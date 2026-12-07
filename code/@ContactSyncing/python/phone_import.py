@@ -26,7 +26,11 @@ def parse_vcf(path, source="phone"):
             phones = [unescape(re.sub(r'^tel:', '', v, flags=re.I)) for v in card.get('TEL',[])]
             uid = card.get('UID',[''])[0] or repr((name, phones, card.get('EMAIL',[]), card.get('ORG',[])))
             key = hashlib.sha256((path.name+'\0'+uid).encode()).hexdigest()[:24]
-            result.append({'id':source+':'+key,'name':name or '(Unnamed contact)',
+            labels = {}
+            for raw, types in card.get('_TEL_TYPES', []):
+                phone = unescape(re.sub(r'^tel:', '', raw, flags=re.I))
+                labels.setdefault(phone, []).extend(types)
+            result.append({'phone_labels': labels, 'id':source+':'+key,'name':name or '(Unnamed contact)',
                            'company':unescape(card.get('ORG',[''])[0]),
                            'phones':list(dict.fromkeys(v for v in phones if v)),
                            'email':', '.join(unescape(v) for v in card.get('EMAIL',[]))})
@@ -39,6 +43,12 @@ def parse_vcf(path, source="phone"):
                 if 'ENCODING=QUOTED-PRINTABLE' in field.upper() or 'ENCODING=BASE64' in field.upper():
                     raise ValueError('Legacy encoded contact fields are not supported.')
                 card.setdefault(name,[]).append(value)
+                if name == 'TEL':
+                    types = []
+                    for parameter in field.split(';')[1:]:
+                        if parameter.upper().startswith('TYPE='):
+                            types.extend({'CELL':'Mobile','WORK':'Business','HOME':'Home','FAX':'Fax','VOICE':'Voice','OTHER':'Other','MAIN':'Main'}.get(t.upper()) for t in parameter[5:].strip('"').split(','))
+                    card.setdefault('_TEL_TYPES', []).append((value, [t for t in types if t and t != 'Voice']))
         elif line.strip(): raise ValueError('Unexpected data outside vCard.')
     if card is not None or not result: raise ValueError('Incomplete or empty vCard file.')
     return result
