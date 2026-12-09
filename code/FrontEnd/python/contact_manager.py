@@ -107,9 +107,16 @@ def name_match_rank(given, family, query):
     return 2
 
 
-def search_name_sort_key(contact, query):
+def search_priority(contact, key, query, favorites):
+    # A favorite gets a boost only within its match tier, never above a
+    # stronger prefix match or the special-name/unnamed sorting policy.
+    favorite=bool(query and favorites.intersection(contact.get('member_ids',(contact['id'],))))
+    return (key[0],name_match_rank(key[1],key[2],query),0 if favorite else 1)
+
+
+def search_name_sort_key(contact, query, favorites=frozenset()):
     key=contact_name_sort_key(contact)
-    return (key[0],name_match_rank(key[1],key[2],query),*key[1:])
+    return (*search_priority(contact,key,query,favorites),*key[1:])
 
 
 def normalized_search_query(query):
@@ -761,10 +768,10 @@ class App:
             # when the user reverses the alphabetical direction.
             query=normalized_search_query(q)
             buckets={}
+            favorites=set(self.favorites())
             for c in visible:
                 key=contact_name_sort_key(c)
-                rank=name_match_rank(key[1],key[2],query)
-                buckets.setdefault((key[0],rank),[]).append((key[1:],c))
+                buckets.setdefault(search_priority(c,key,query,favorites),[]).append((key[1:],c))
             return [c for bucket in sorted(buckets) for _,c in sorted(buckets[bucket],key=lambda pair:pair[0],reverse=self.sort_reverse)]
         present=[c for c in visible if sort_value(c)]
         missing=[c for c in visible if not sort_value(c)]
@@ -1381,14 +1388,14 @@ class App:
             self.keypad_hint.configure(text='Name or phone number',fg=MUTED)
             self.hide_keypad_results(); return
         self.keypad_build_index()
-        signature=q.casefold()
+        favorites=frozenset(self.favorites())
+        signature=(q.casefold(),favorites)
         if signature==self.keypad_query_signature: return
         query=normalized_search_query(q)
         buckets={}
         for c,lines,key in self.keypad_index:
             if not matches(c,q): continue
-            rank=name_match_rank(key[1],key[2],query)
-            buckets.setdefault((key[0],rank),[]).append((c,lines))
+            buckets.setdefault(search_priority(c,key,query,favorites),[]).append((c,lines))
         groups=[item for bucket in sorted(buckets) for item in buckets[bucket]]
         if not groups:
             self.hide_keypad_results(); self.keypad_query_signature=signature
@@ -1587,13 +1594,19 @@ class App:
     def render_dock(self):
         if not hasattr(self,'inner'): return
         q=self.search_text(self.dock_query).strip()
-        items=sorted((c for c in self.contacts if matches(c,q)),key=lambda c:search_name_sort_key(c,normalized_search_query(q))) if q else self.favorite_contacts()
-        signature=(self.profile,q,items,frozenset(self.expanded_dock_contacts),frozenset(self.favorites()))
+        favorites=frozenset(self.favorites())
+        query=normalized_search_query(q)
+        items=sorted((c for c in self.contacts if matches(c,q)),key=lambda c:search_name_sort_key(c,query,favorites)) if q else self.favorite_contacts()
+        signature=(self.profile,q,items,frozenset(self.expanded_dock_contacts),favorites)
         if signature!=self.dock_signature:
             self.dock_signature=signature
             self.render_speed_rows(self.inner,items,self.expanded_dock_contacts,self.toggle_dock_contact,self.dock,GREEN,q)
             self.canvas.yview_moveto(0)
         self.render_sidebar()
+        # Favorites can change while the keypad overlay is open. Refresh its
+        # ranking without invalidating the cached contacts or card pool.
+        if getattr(self,'keypad_query_signature',None) is not None:
+            self.update_keypad_results()
 
     def render_speed_rows(self,inner,items,expanded,toggle,parent,background,q='',limit=150):
         for w in inner.winfo_children(): w.destroy()

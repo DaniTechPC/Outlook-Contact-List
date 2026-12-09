@@ -732,6 +732,30 @@ class WindowTests(unittest.TestCase):
         a.keypad_value.set('abe'); self.pump(.05)
         self.assertEqual([d[0] for d in a.keypad_details],['Abe Smith'])
 
+    def test_favorite_search_priority(self):
+        a=self.app
+        records=[('abe','Abe Smith','3105550101'),('ben','Ben Randall (Business Line)','3105550102'),('ben2','Ben Randall (Cell)','3105550103'),('bea','Beatrice Adams','3105550104'),('al','Alice Benson','3105550105'),('zel','Zelda Benson','3105550106')]
+        a.raw_contacts=[dict(id=i,name=n,phones=[p],company='',email='',source='demo') for i,n,p in records]
+        a.apply_preferences()
+        # Mark only a secondary grouped record as favorite to test membership.
+        a.prefs.groups['Favorites'][:]=['ben2','abe','zel']
+        a.render(); a.render_dock()
+        self.assertEqual([c['name'] for c in a.visible_contacts()],['Abe Smith','Alice Benson','Beatrice Adams','Ben Randall','Zelda Benson'])
+        a.query.set('be'); a.toggle_dock(); a.dock_query.set('be')
+        a.keypad_focus(); a.keypad_value.set('be'); self.pump(.1)
+        expected=['Ben Randall','Beatrice Adams','Zelda Benson','Alice Benson','Abe Smith']
+        self.assertEqual([c['name'] for c in a.visible_contacts()],expected)
+        self.assertEqual([w.winfo_children()[0].winfo_children()[0].cget('text').strip() for w in a.inner.winfo_children()],expected)
+        self.assertEqual([d[0] for d in a.keypad_details],expected)
+        a.sort_by('name'); self.assertEqual([c['name'] for c in a.visible_contacts()],expected)
+        a.keypad_choose_index(0); self.assertEqual([d[5] for d in a.keypad_details[:3]],['group','child','child'])
+        # Changing favorites should refresh all active results without retyping.
+        a.prefs.groups['Favorites'][:]=['abe','bea']
+        a.render(); a.render_dock(); self.pump(.05)
+        self.assertEqual([d[0] for d in a.keypad_details if d[5]!='child'],['Beatrice Adams','Ben Randall','Alice Benson','Zelda Benson','Abe Smith'])
+        self.assertEqual([c['name'] for c in a.visible_contacts()],['Beatrice Adams','Ben Randall','Zelda Benson','Alice Benson','Abe Smith'])
+        self.assertEqual([c['name'] for c in a.favorite_contacts()],['Abe Smith','Beatrice Adams'])
+
     def test_native_transition_configuration(self):
         # Mock Win32 at the API boundary; a real DWM compositor is not available
         # in Linux. Check pointer types, BOOL, attribute, and one call per HWND.
