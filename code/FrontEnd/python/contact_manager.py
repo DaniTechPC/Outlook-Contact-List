@@ -31,6 +31,92 @@ def name_sort_key(value):
 
 
 @lru_cache(maxsize=16384)
+def personal_sort_parts(display, personal, first, last):
+    """Use given name first, then family name, independent of display format."""
+    if first or last:
+        # Strip recognized line suffixes and bracketed annotations from the
+        # structured name without letting a middle name outrank the surname.
+        combined=' '.join(filter(None,(first,last)))
+        base,_=name_parts(combined)
+        if base!=combined and first and base.startswith(first+' '):
+            last=base[len(first):].strip()
+        clean=lambda v: re.sub(r'\([^()]*\)|\[[^\[\]]*\]', ' ',v).strip()
+        given,family=clean(first),clean(last)
+    else:
+        base=name_parts(personal or display)[0]
+        base=re.sub(r'\([^()]*\)|\[[^\[\]]*\]', ' ',base).strip()
+        if ',' in base:
+            family,given=(part.strip() for part in base.split(',',1))
+        else:
+            parts=base.split(maxsplit=1)
+            given=parts[0] if parts else ''
+            family=parts[1] if len(parts)>1 else ''
+    if not given:
+        given,family=family,''
+    return (name_sort_key(given)[1],name_sort_key(family)[1])
+
+
+def keypad_person_name(contact):
+    """Display a personal name, never a line label or the number being dialed."""
+    first=contact.get('first_name') or ''
+    last=contact.get('last_name') or ''
+    if not (first or last):
+        for member in contact.get('members',()):
+            if member.get('first_name') or member.get('last_name'):
+                first=member.get('first_name') or ''
+                last=member.get('last_name') or ''
+                break
+    structured=' '.join(filter(None,(first,last)))
+    personal=structured or contact.get('quick_name') or contact.get('search_name') or contact['name']
+    clean=name_parts(personal)[0]
+    clean=' '.join(re.sub(r'\([^()]*\)|\[[^\[\]]*\]', ' ',clean).split())
+    if not structured and ',' in clean:
+        family,given=(part.strip() for part in clean.split(',',1))
+        clean=' '.join(filter(None,(given,family)))
+    return clean or contact['name']
+
+
+def contact_name_sort_key(contact):
+    display=contact['name']
+    personal=contact.get('quick_name') or contact.get('search_name') or ''
+    first=contact.get('first_name') or ''
+    last=contact.get('last_name') or ''
+    # Grouped records can inherit structured names from a member; prefer
+    # the representative's fields, then a member with real name fields.
+    if not (first or last):
+        for member in contact.get('members',()):
+            if member.get('first_name') or member.get('last_name'):
+                first=member.get('first_name') or ''
+                last=member.get('last_name') or ''
+                break
+    category=name_sort_key(display)[0]
+    given,family=personal_sort_parts(display,personal,first,last)
+    if category==0 and (first or last or personal):
+        category=name_sort_key(' '.join(filter(None,(first,last))) or personal)[0]
+    return (category,given,family,name_sort_key(display)[1],contact['id'])
+
+
+@lru_cache(maxsize=32768)
+def name_match_rank(given, family, query):
+    """Given-name prefix, other name-word prefix, then substring match."""
+    parts=query.split()
+    if not parts: return 0
+    words=(given+' '+family).split()
+    if all(any(word.startswith(part) for word in words) for part in parts):
+        return 0 if given.startswith(parts[0]) else 1
+    return 2
+
+
+def search_name_sort_key(contact, query):
+    key=contact_name_sort_key(contact)
+    return (key[0],name_match_rank(key[1],key[2],query),*key[1:])
+
+
+def normalized_search_query(query):
+    return ' '.join(name_sort_key(query)[1].split())
+
+
+@lru_cache(maxsize=16384)
 def dialable(value):
     try: return manual_number(value)
     except (ValueError, TypeError, AttributeError): return None
@@ -129,6 +215,7 @@ class App:
         self.prefs=Preferences(); self.prefs.select('demo')
         self.cfg,self.config_error=runtime_config()
         self.source_detail=''; self.last_success=None
+        self.native_transition_hwnd=None; self.native_transition_disabled=False
         self.error_log=[]; self.error_window=None; self.error_text=None; self.active_diagnostics=set()
         root.report_callback_exception=self.report_callback_error
         self.alias=self.cfg.get('user_alias','').strip() or 'Randall'
@@ -313,7 +400,7 @@ class App:
         widget=event.widget
         if not self.manager_event(widget): return
         self.manager_click_generation+=1
-        if widget in (getattr(self,'keypad_results',None),getattr(self,'keypad_call',None)):
+        if self.is_keypad_result(widget) or widget is getattr(self,'keypad_call',None):
             self.manager_text_target=self.keypad_entry
             return
         if widget is not self.keypad_entry:
@@ -370,7 +457,7 @@ class App:
     def manager_escape(self,event=None):
         if not self.manager_event(event.widget if event is not None else self.root): return
         # Escape exits manual dialing as well as returning to contact search.
-        if event is not None and (event.widget in (self.keypad_entry,self.keypad_results) or self.manager_text_target is self.keypad_entry):
+        if event is not None and (event.widget is self.keypad_entry or self.is_keypad_result(event.widget) or self.manager_text_target is self.keypad_entry):
             self.keypad_value.set('')
         self.hide_keypad_results()
         self.manager_text_target=None
@@ -395,7 +482,7 @@ class App:
             return
         # Main search is always a valid destination. Other entries require an
         # explicit click, Tab navigation or keypad command to keep keyboard input.
-        if widget is self.entry or widget is self.manager_text_target or (widget is self.keypad_results and self.manager_text_target is self.keypad_entry):
+        if widget is self.entry or widget is self.manager_text_target or (self.is_keypad_result(widget) and self.manager_text_target is self.keypad_entry):
             return
         # Do not swallow shortcuts or navigation.
         # Do not treat NumLock/other platform modifier bits as shortcuts.
@@ -672,12 +759,16 @@ class App:
         if self.sort_key=='name':
             # Keep special names and placeholders below alphabetic names even
             # when the user reverses the alphabetical direction.
-            buckets=[[],[],[]]
-            for c in visible: buckets[name_sort_key(c['name'])[0]].append(c)
-            return [c for bucket in buckets for c in sorted(bucket,key=lambda c:(name_sort_key(c['name'])[1],c['id']),reverse=self.sort_reverse)]
+            query=normalized_search_query(q)
+            buckets={}
+            for c in visible:
+                key=contact_name_sort_key(c)
+                rank=name_match_rank(key[1],key[2],query)
+                buckets.setdefault((key[0],rank),[]).append((key[1:],c))
+            return [c for bucket in sorted(buckets) for _,c in sorted(buckets[bucket],key=lambda pair:pair[0],reverse=self.sort_reverse)]
         present=[c for c in visible if sort_value(c)]
         missing=[c for c in visible if not sort_value(c)]
-        return sorted(present,key=lambda c:(sort_value(c),c['name'].casefold()),reverse=self.sort_reverse)+missing
+        return sorted(present,key=lambda c:(sort_value(c),contact_name_sort_key(c)),reverse=self.sort_reverse)+missing
 
     def update_headings(self):
         for key,label in [('name','Name'),('company','Company'),('phone','Phone')]:
@@ -1062,7 +1153,7 @@ class App:
 
     def apply_preferences(self):
         self.unmerged_contacts=self.prefs.apply(self.raw_contacts); self.contacts=merge_contacts(self.unmerged_contacts,self.prefs.current.get('separate_ids',[])); self.contact_by_id={c['id']:c for c in self.contacts}; self.update_info(); self.render(); self.render_dock()
-        if self.keypad_choices: self.update_keypad_results()
+        if self.keypad_choices or (getattr(self,'keypad_query_signature',None) is not None): self.update_keypad_results()
 
     def choose(self,title,options,parent):
         w=self.dialog_window(title,parent); result=[None]
@@ -1084,14 +1175,17 @@ class App:
         entry=tk.Entry(parent,textvariable=self.keypad_value,bg=BG,fg=WHITE,insertbackground=WHITE,
                        relief='flat',bd=0,highlightthickness=0,font=(FONT,14,'bold'),justify='center',width=1)
         self.keypad_entry=entry
+        self.keypad_selected=None; self.keypad_selecting=False
         entry.pack(fill='x',ipady=4,pady=(0,3))
         hint=tk.Label(keypad_heading,text='Name or phone number',bg=PANEL,fg=MUTED,font=(FONT,9,'bold'),wraplength=175,justify='right')
         hint.pack(side='right'); self.keypad_hint=hint
         def append(char):
+            if self.keypad_selected is not None: self.keypad_value.set('')
             if entry.selection_present(): entry.delete('sel.first','sel.last')
             entry.insert('insert',char); self.keypad_focus()
         def backspace():
-            if entry.selection_present(): entry.delete('sel.first','sel.last')
+            if self.keypad_selected is not None: self.keypad_value.set('')
+            elif entry.selection_present(): entry.delete('sel.first','sel.last')
             elif entry.index('insert')>0: entry.delete(entry.index('insert')-1)
             self.keypad_focus()
         def clear():
@@ -1100,18 +1194,43 @@ class App:
             if self.keypad_choices:
                 self.keypad_choose()
                 return 'break'
+            if self.keypad_selected is not None:
+                # Enter can select a suggestion, but only the Call button dials it.
+                if event is not None: return 'break'
+                name,number,_label=self.keypad_selected
+                self.call({'name':name,'phones':[number]},self.root)
+                return 'break'
             try: number=manual_number(self.keypad_value.get())
             except ValueError as e:
                 self.record_error('Call',str(e))
                 hint.configure(text='Enter a valid full phone number',fg=RED); self.keypad_focus(); return 'break'
             self.call({'name':number,'phones':[number]},self.root)
             return 'break'
-        self.keypad_choices=[]
-        self.keypad_results=tk.Listbox(parent,bg=BG,fg=WHITE,selectbackground=ACCENT,selectforeground=WHITE,
-                                       font=(FONT,10,'bold'),height=1,exportselection=False,relief='flat',bd=0,
-                                       highlightthickness=1,highlightbackground=ACCENT,takefocus=False)
-        self.keypad_results.bind('<ButtonRelease-1>',self.keypad_choose_click)
-        self.keypad_value.trace_add('write',lambda *_:self.update_keypad_results())
+        self.keypad_choices=[]; self.keypad_choice_index=0; self.keypad_cards=[]
+        self.keypad_details=[]; self.keypad_card_indices=[]; self.keypad_card_content=[]
+        self.keypad_groups=[]; self.keypad_expanded=set(); self.keypad_total=0
+        self.keypad_index_source=None; self.keypad_index=[]; self.keypad_query_signature=None
+        self.keypad_overlay_visible=False; self.keypad_rendering=False
+        self.keypad_results=tk.Frame(parent,bg=GREEN,highlightthickness=1,highlightbackground=ACCENT,bd=0)
+        heading=tk.Frame(self.keypad_results,bg=GREEN); heading.pack(fill='x',padx=8,pady=(5,4))
+        tk.Label(heading,text='Select a number',bg=GREEN,fg=PURPLE,font=(FONT,11,'bold'),anchor='w').pack(side='left')
+        self.keypad_result_count=tk.Label(heading,bg=GREEN,fg=MUTED,font=(FONT,9,'bold')); self.keypad_result_count.pack(side='right')
+        body=tk.Frame(self.keypad_results,bg=GREEN); body.pack(fill='both',expand=True,padx=4,pady=(0,4))
+        self.keypad_canvas=tk.Canvas(body,bg=GREEN,highlightthickness=0,bd=0,height=1,width=1,takefocus=False)
+        self.keypad_scroll=ttk.Scrollbar(body,orient='vertical',style='Dark.Vertical.TScrollbar',takefocus=False,command=self.keypad_canvas.yview)
+        self.keypad_scroll.pack(side='right',fill='y'); self.keypad_canvas.pack(side='left',fill='both',expand=True)
+        self.keypad_canvas.configure(yscrollcommand=self.keypad_scrolled)
+        self.keypad_inner=tk.Frame(self.keypad_canvas,bg=GREEN)
+        self.keypad_canvas_item=self.keypad_canvas.create_window((0,0),window=self.keypad_inner,anchor='nw',height=1)
+        self.keypad_canvas.bind('<Configure>',self.keypad_canvas_resize)
+        self.keypad_result_name_font=tkfont.Font(root=self.root,font=(FONT,12,'bold'))
+        self.keypad_result_phone_font=tkfont.Font(root=self.root,font=(FONT,10,'bold'))
+        self.keypad_result_height=max(44,self.keypad_result_name_font.metrics('linespace')+self.keypad_result_phone_font.metrics('linespace')+10)
+        self.keypad_stride=self.keypad_result_height+2
+        self.keypad_canvas.configure(yscrollincrement=self.keypad_stride)
+        for widget in (self.keypad_results,heading,body,self.keypad_canvas,self.keypad_inner,self.keypad_scroll):
+            for event in ('<MouseWheel>','<Button-4>','<Button-5>'): widget.bind(event,self.keypad_results_wheel,add='+')
+        self.keypad_value.trace_add('write',self.keypad_input_changed)
         entry.bind('<FocusIn>',lambda e:self.update_keypad_results(),add='+')
         entry.bind('<Down>',lambda e:self.keypad_move(1))
         entry.bind('<Up>',lambda e:self.keypad_move(-1))
@@ -1129,54 +1248,220 @@ class App:
         self.keypad_call.pack(side='right',fill='x',expand=True,padx=(8,0))
         entry.bind('<Return>',submit); entry.bind('<KP_Enter>',submit)
 
+    def is_keypad_result(self,widget):
+        panel=getattr(self,'keypad_results',None)
+        while widget is not None:
+            if widget is panel and panel is not None: return True
+            widget=getattr(widget,'master',None)
+        return False
+
     def hide_keypad_results(self):
         if hasattr(self,'keypad_results'):
-            self.keypad_results.pack_forget()
-            self.keypad_choices=[]
+            if self.keypad_overlay_visible:
+                self.keypad_results.place_forget()
+            self.keypad_overlay_visible=False
+            self.keypad_query_signature=None
+            self.keypad_choices=[]; self.keypad_details=[]; self.keypad_choice_index=0
+            self.keypad_groups=[]; self.keypad_expanded.clear(); self.keypad_total=0
 
-    def update_keypad_results(self):
-        if not hasattr(self,'keypad_keys_frame'): return
-        q=self.keypad_value.get().strip()
-        self.keypad_hint.configure(text='Name or phone number',fg=MUTED)
-        self.hide_keypad_results()
-        if not any(ch.isalpha() for ch in q): return
-        choices=[]
-        for c in sorted((c for c in self.contacts if matches(c,q)),key=self.dock_sort_key):
+    def keypad_results_wheel(self,event):
+        self.keypad_canvas.yview_scroll(-1 if getattr(event,'num',0)==4 or getattr(event,'delta',0)>0 else 1,'units')
+        return 'break'
+
+    def keypad_canvas_resize(self,event):
+        self.keypad_canvas.itemconfigure(self.keypad_canvas_item,width=event.width)
+        self.keypad_paint_cards()
+
+    def keypad_scrolled(self,first,last):
+        self.keypad_scroll.set(first,last)
+        self.keypad_paint_cards()
+
+    def keypad_build_index(self):
+        # Contact lists are replaced, never mutated in place, by apply_preferences.
+        # Cache ordering and callable lines once per contact snapshot.
+        if self.keypad_index_source is self.contacts: return
+        index=[]
+        for c in sorted(self.contacts,key=self.dock_sort_key):
+            lines=[]
+            personal=keypad_person_name(c)
             for line in c.get('lines',[]):
                 number=line['number']
                 if not dialable(number): continue
                 label=' / '.join(line['labels'])
-                choices.append((c['name']+(' · '+label if label else '')+' · '+format_phone(number),number))
-        self.keypad_choices=choices
-        box=self.keypad_results
-        box.delete(0,'end')
-        if not choices:
+                lines.append((c.get('quick_name') or c['name'],label,number,c['name'],personal,'line',c['id'],0))
+            if lines: index.append((c,lines,contact_name_sort_key(c)))
+        self.keypad_index=index
+        self.keypad_index_source=self.contacts
+        self.keypad_query_signature=None
+
+    def keypad_create_card(self):
+        # A maximum of six persistent cards covers four visible rows plus
+        # overscan. The scroll region represents the entire result list.
+        slot=len(self.keypad_cards)
+        row=tk.Frame(self.keypad_inner,bg=ROW,padx=8,pady=4,height=self.keypad_result_height,cursor='hand2')
+        row.pack_propagate(False)
+        arrow=tk.Label(row,text='›',bg=ROW,fg=PURPLE,font=(FONT,22,'bold'),cursor='hand2'); arrow.pack(side='right',padx=(4,0))
+        info=tk.Frame(row,bg=ROW,cursor='hand2'); info.pack(side='left',fill='both',expand=True)
+        top=tk.Label(info,bg=ROW,fg=WHITE,font=self.keypad_result_name_font,anchor='w',cursor='hand2'); top.pack(fill='x')
+        sub=tk.Label(info,bg=ROW,fg=MUTED,font=self.keypad_result_phone_font,anchor='w',cursor='hand2'); sub.pack(fill='x')
+        widgets=(row,arrow,info,top,sub)
+        self.keypad_cards.append((widgets,ROW)); self.keypad_card_indices.append(None); self.keypad_card_content.append(None)
+        for widget in widgets:
+            widget.bind('<Enter>',lambda e,slot=slot:self.keypad_slot_select(slot))
+            widget.bind('<ButtonRelease-1>',lambda e,slot=slot:self.keypad_slot_choose(slot))
+            for event in ('<MouseWheel>','<Button-4>','<Button-5>'): widget.bind(event,self.keypad_results_wheel,add='+')
+        if hasattr(self,'search_input_tag'): self.register_search_input(row)
+
+    def keypad_slot_select(self,slot):
+        index=self.keypad_card_indices[slot]
+        if index is not None and self.keypad_overlay_visible and index<len(self.keypad_choices): self.keypad_select(index,scroll=False)
+
+    def keypad_slot_choose(self,slot):
+        index=self.keypad_card_indices[slot]
+        if index is not None and self.keypad_overlay_visible and index<len(self.keypad_choices): return self.keypad_choose_index(index)
+        return 'break'
+
+    def keypad_paint_cards(self):
+        if self.keypad_rendering or not self.keypad_overlay_visible: return
+        self.keypad_rendering=True
+        try:
+            count=len(self.keypad_details)
+            if not count: return
+            first=max(0,min(count-1,int(self.keypad_canvas.canvasy(0)//self.keypad_stride)))
+            start=max(0,first-1); end=min(count,first+5)
+            while len(self.keypad_cards)<min(6,count): self.keypad_create_card()
+            pool=len(self.keypad_cards)
+            wanted={i%pool:i for i in range(start,end)}
+            for slot,(widgets,_) in enumerate(self.keypad_cards):
+                index=wanted.get(slot)
+                row,arrow,info,top,sub=widgets
+                if index is None:
+                    if self.keypad_card_indices[slot] is not None: row.place_forget()
+                    self.keypad_card_indices[slot]=None
+                    continue
+                name,label,number,_,_personal,kind,cid,count_lines=self.keypad_details[index]
+                opened=kind=='group' and cid in self.keypad_expanded
+                content=(name,label,number,kind,opened,count_lines)
+                if self.keypad_card_content[slot]!=content:
+                    if kind=='group':
+                        title=name; subtitle=f'{count_lines} numbers · '+('collapse' if opened else 'expand')
+                        glyph='⌄' if opened else '›'
+                    elif kind=='child':
+                        title='    '+(label or 'Phone'); subtitle='    '+format_phone(number); glyph='›'
+                    else:
+                        title=name; subtitle=(label+' · ' if label else '')+format_phone(number); glyph='›'
+                    top.configure(text=self.dock_fit(title,self.keypad_result_name_font,245))
+                    sub.configure(text=self.dock_fit(subtitle,self.keypad_result_phone_font,245))
+                    arrow.configure(text=glyph)
+                    self.keypad_card_content[slot]=content
+                color=ACCENT if index==self.keypad_choice_index else (ROW if index%2==0 else ALT)
+                if row.cget('bg')!=color:
+                    for widget in widgets: widget.configure(bg=color)
+                if self.keypad_card_indices[slot]!=index:
+                    row.place(x=0,y=index*self.keypad_stride,relwidth=1,height=self.keypad_result_height)
+                    self.keypad_card_indices[slot]=index
+        finally:
+            self.keypad_rendering=False
+
+    def keypad_input_changed(self,*_):
+        if not self.keypad_selecting:
+            self.keypad_selected=None
+        self.update_keypad_results()
+
+    def update_keypad_results(self):
+        if not hasattr(self,'keypad_keys_frame'): return
+        if self.keypad_selected is not None:
+            # Focusing or refreshing must not reopen the overlay for a chosen name.
+            self.hide_keypad_results()
+            label=self.keypad_selected[2]
+            self.keypad_hint.configure(text='Ready to call'+(' · '+label if label else ''),fg=PURPLE)
+            return
+        q=self.keypad_value.get().strip()
+        if not any(ch.isalpha() for ch in q):
+            self.keypad_hint.configure(text='Name or phone number',fg=MUTED)
+            self.hide_keypad_results(); return
+        self.keypad_build_index()
+        signature=q.casefold()
+        if signature==self.keypad_query_signature: return
+        query=normalized_search_query(q)
+        buckets={}
+        for c,lines,key in self.keypad_index:
+            if not matches(c,q): continue
+            rank=name_match_rank(key[1],key[2],query)
+            buckets.setdefault((key[0],rank),[]).append((c,lines))
+        groups=[item for bucket in sorted(buckets) for item in buckets[bucket]]
+        if not groups:
+            self.hide_keypad_results(); self.keypad_query_signature=signature
             self.keypad_hint.configure(text='No callable contacts',fg=MUTED); return
-        for label,_ in choices: box.insert('end',label)
-        box.configure(height=min(3,len(choices)))
-        box.selection_set(0); box.activate(0)
-        box.pack(fill='x',before=self.keypad_keys_frame,pady=(0,3))
-        if hasattr(self,'search_input_tag'): self.register_search_input(box)
+        self.keypad_hint.configure(text='Name or phone number',fg=MUTED)
+        self.keypad_query_signature=signature
+        self.keypad_total=len(groups)
+        self.keypad_groups=groups[:150]
+        self.keypad_expanded.intersection_update(c['id'] for c,_ in self.keypad_groups)
+        self.keypad_rebuild_rows(reset=True)
+
+    def keypad_rebuild_rows(self,reset=False):
+        # Expand only the selected group, retaining the virtual card pool.
+        details=[]
+        for c,lines in self.keypad_groups:
+            if len(lines)==1:
+                details.append(lines[0]); continue
+            name,_,_,display,personal,*_=lines[0]
+            details.append((name,'',None,display,personal,'group',c['id'],len(lines)))
+            if c['id'] in self.keypad_expanded:
+                details.extend((*line[:5],'child',line[6],0) for line in lines)
+        self.keypad_details=details
+        self.keypad_choices=[(display if number is None else display+(' · '+label if label else '')+' · '+format_phone(number),number) for _,label,number,display,_,_,_,_ in details]
+        if reset: self.keypad_choice_index=0
+        else: self.keypad_choice_index=min(self.keypad_choice_index,len(details)-1)
+        total=self.keypad_total
+        self.keypad_result_count.configure(text=f'{total} matches' if total<=150 else f'150 of {total} · refine')
+        height=len(details)*self.keypad_stride
+        self.keypad_canvas.configure(height=min(4,len(details))*self.keypad_stride,scrollregion=(0,0,1,height))
+        self.keypad_canvas.itemconfigure(self.keypad_canvas_item,height=height)
+        if reset: self.keypad_canvas.yview_moveto(0)
+        if not self.keypad_overlay_visible:
+            self.keypad_results.place(in_=self.keypad_keys_frame,relx=0,rely=0,relwidth=1,anchor='nw')
+            self.keypad_results.lift(); self.keypad_overlay_visible=True
+        self.keypad_paint_cards()
+
+    def keypad_select(self,index,scroll=True,reset=False):
+        if not self.keypad_choices: return
+        self.keypad_choice_index=max(0,min(len(self.keypad_choices)-1,index))
+        if scroll:
+            height=len(self.keypad_choices)*self.keypad_stride
+            top=self.keypad_choice_index*self.keypad_stride; bottom=top+self.keypad_stride
+            canvas=self.keypad_canvas; start=canvas.canvasy(0); visible=canvas.winfo_height()
+            if top<start: canvas.yview_moveto(top/height)
+            elif bottom>start+visible: canvas.yview_moveto(max(0,(bottom-visible)/height))
+        self.keypad_paint_cards()
 
     def keypad_move(self,step):
         if not self.keypad_choices: return
-        box=self.keypad_results; sel=box.curselection()
-        idx=max(0,min(len(self.keypad_choices)-1,(sel[0] if sel else 0)+step))
-        box.selection_clear(0,'end'); box.selection_set(idx); box.activate(idx); box.see(idx)
+        self.keypad_select(self.keypad_choice_index+step)
         return 'break'
 
-    def keypad_choose_click(self,event):
+    def keypad_choose_index(self,index):
         if self.keypad_choices:
-            self.keypad_results.selection_clear(0,'end')
-            self.keypad_results.selection_set(self.keypad_results.nearest(event.y))
-            self.keypad_choose()
+            self.keypad_select(index,scroll=False); self.keypad_choose()
         return 'break'
 
     def keypad_choose(self):
-        selected=self.keypad_results.curselection()
-        if not selected or not self.keypad_choices: return
-        number=self.keypad_choices[selected[0]][1]
-        self.keypad_value.set(number)
+        if not self.keypad_choices: return
+        _,label,number,_,name,kind,cid,_=self.keypad_details[self.keypad_choice_index]
+        if kind=='group':
+            if cid in self.keypad_expanded: self.keypad_expanded.remove(cid)
+            else: self.keypad_expanded.add(cid)
+            self.keypad_rebuild_rows()
+            self.keypad_select(self.keypad_choice_index)
+            self.keypad_focus()
+            return
+        self.keypad_selected=(name,number,label)
+        self.keypad_selecting=True
+        try:
+            self.keypad_value.set(name)
+        finally:
+            self.keypad_selecting=False
         self.keypad_entry.icursor('end'); self.keypad_focus()
 
     def dock_submit(self,event=None):
@@ -1245,9 +1530,7 @@ class App:
 
     @staticmethod
     def dock_sort_key(contact):
-        display=contact.get('quick_name') or contact['name']
-        key=name_sort_key(display)
-        return (2 if name_sort_key(contact['name'])[0]==2 else key[0],key[1],contact['name'].casefold(),contact['id'])
+        return contact_name_sort_key(contact)
 
     @staticmethod
     def dock_fit(text, font, width=230):
@@ -1304,7 +1587,7 @@ class App:
     def render_dock(self):
         if not hasattr(self,'inner'): return
         q=self.search_text(self.dock_query).strip()
-        items=sorted((c for c in self.contacts if matches(c,q)),key=self.dock_sort_key) if q else self.favorite_contacts()
+        items=sorted((c for c in self.contacts if matches(c,q)),key=lambda c:search_name_sort_key(c,normalized_search_query(q))) if q else self.favorite_contacts()
         signature=(self.profile,q,items,frozenset(self.expanded_dock_contacts),frozenset(self.favorites()))
         if signature!=self.dock_signature:
             self.dock_signature=signature
@@ -1410,18 +1693,53 @@ class App:
     def show(self):
         self.collapse(); self.main_hidden=False; self.root.deiconify(); self.root.lift(); self.root.focus_force()
 
+    def restore_existing_instance(self):
+        """Handle a second EXE launch without rebuilding or resetting the UI."""
+        if self.closing:return
+        self.main_hidden=False
+        if self.root.state() in ('iconic','withdrawn'):
+            self.root.deiconify()
+        # Keep any active dialog and its text/grab intact.
+        grab=self.root.grab_current()
+        target=grab.winfo_toplevel() if grab is not None else self.root
+        target.lift(); target.focus_force()
+        self.unhide_dock()
+        self.update_dock_visibility()
+
     def close_main(self):
         if self.root.state()=='iconic': self.exit(); return
         self.collapse(); self.main_hidden=True; self.root.iconify()
 
     def on_unmap(self,e):
         if e.widget is not self.root or self.closing:return
+        self.hide_keypad_results(); self.clear_hover()
         if self.root.state()=='iconic': self.main_hidden=True
+
+    def configure_native_transitions(self):
+        # Avoid DWM animating partially painted Tk child HWNDs. This setting
+        # affects only the manager HWND, never Windows-wide animation settings.
+        if os.name!='nt': return
+        try:
+            from ctypes import wintypes
+            u=ctypes.windll.user32
+            u.GetAncestor.argtypes=(wintypes.HWND,wintypes.UINT); u.GetAncestor.restype=wintypes.HWND
+            hwnd=u.GetAncestor(self.root.winfo_id(),2)
+            if not hwnd or hwnd==self.native_transition_hwnd: return
+            self.native_transition_hwnd=hwnd
+            set_attr=ctypes.windll.dwmapi.DwmSetWindowAttribute
+            set_attr.argtypes=(wintypes.HWND,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD); set_attr.restype=ctypes.c_long
+            enabled=wintypes.BOOL(1)
+            result=set_attr(hwnd,3,ctypes.byref(enabled),ctypes.sizeof(enabled))
+            self.native_transition_disabled=(result==0)
+            if result!=0: self.record_error('Window rendering',f'Windows transition workaround unavailable (HRESULT {result & 0xffffffff:#010x})')
+        except (OSError,AttributeError,tk.TclError) as exc:
+            self.record_error('Window rendering',str(exc))
 
     def on_map(self,e):
         if e.widget is not self.root or self.closing:return
         # Restoring the taskbar entry now restores BOTH windows. Never
         # re-minimize root after mapping: that caused the visible flash.
+        self.configure_native_transitions()
         self.main_hidden=False; self.unhide_dock()
         self.update_dock_visibility()
 

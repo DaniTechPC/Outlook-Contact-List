@@ -116,6 +116,8 @@ def parse_csv(path):
             payload = json.dumps(record, ensure_ascii=False, sort_keys=True)
             key = hashlib.sha256((path.name.casefold() + '\0' + payload).encode('utf-8')).hexdigest()[:32]
             record['id'] = 'microsoft_csv:' + key
+            # Add sort metadata after hashing: existing CSV IDs and favorites stay stable.
+            record.update(first_name=get(FIRST), last_name=get(LAST))
             records[record['id']] = record
     except csv.Error as exc:
         raise ValueError(f'Invalid CSV near line {reader.line_num}: {exc}') from exc

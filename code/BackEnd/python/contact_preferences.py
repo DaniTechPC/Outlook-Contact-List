@@ -52,5 +52,14 @@ class Preferences:
                 if cid in ids: ids.remove(cid)
         self.change(action)
     def apply(self,contacts):
-        return [dict(c,**self.current['edits'].get(c['id'],{})) for c in contacts if c['id'] not in self.current['excluded']]
+        result=[]
+        for c in contacts:
+            if c['id'] in self.current['excluded']: continue
+            edits=self.current['edits'].get(c['id'],{})
+            record=dict(c,**edits)
+            if 'name' in edits and edits['name'] != c['name']:
+                # Local edits must not sort by obsolete upstream name fields.
+                record.update(first_name='',last_name='',quick_name=edits['name'],search_name='')
+            result.append(record)
+        return result
     def restore(self): self.change(lambda:self.current.update({'excluded':[]}))

@@ -30,7 +30,15 @@ def parse_vcf(path, source="phone"):
             for raw, types in card.get('_TEL_TYPES', []):
                 phone = unescape(re.sub(r'^tel:', '', raw, flags=re.I))
                 labels.setdefault(phone, []).extend(types)
+            # N stores family and given names separately from the formatted
+            # display name (FN). Keep display and existing IDs unchanged.
+            structured = re.split(r'(?<!\\);', card.get('N',[''])[0])
+            search_name = ' '.join(unescape(structured[i]).strip() for i in (1,0)
+                                   if i < len(structured) and structured[i].strip())
             result.append({'phone_labels': labels, 'id':source+':'+key,'name':name or '(Unnamed contact)',
+                           'search_name':search_name,
+                           'first_name':unescape(structured[1]).strip() if len(structured)>1 else '',
+                           'last_name':unescape(structured[0]).strip() if structured else '',
                            'company':unescape(card.get('ORG',[''])[0]),
                            'phones':list(dict.fromkeys(v for v in phones if v)),
                            'email':', '.join(unescape(v) for v in card.get('EMAIL',[]))})

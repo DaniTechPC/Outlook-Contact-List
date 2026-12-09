@@ -80,6 +80,27 @@ class WindowTests(unittest.TestCase):
             a.dock_entry.event_generate('<Return>'); self.pump(.05)
             call.assert_called_once_with({'name':'3105550101','phones':['3105550101']},a.dock)
 
+    def test_duplicate_launch_restores_existing_windows(self):
+        from main import watch_activation
+        from unittest.mock import Mock
+        a=self.app; r=self.root
+        a.query.set('Andrew'); self.pump()
+        a.close_main(); self.pump(); a.hide_dock(); self.pump()
+        self.assertEqual(r.state(),'iconic')
+        self.assertEqual(a.dock.state(),'withdrawn')
+        guard=Mock(); guard.activation_pending.side_effect=[True,False,False,False,False,False,False,False,False,False]
+        root_id=r.winfo_id(); dock_id=a.dock.winfo_id()
+        watch_activation(r,a,guard); self.pump(.5)
+        self.assertEqual(r.state(),'normal')
+        self.assertTrue(a.dock.winfo_ismapped())
+        self.assertEqual(a.query.get(),'Andrew')
+        self.assertEqual(r.winfo_id(),root_id)
+        self.assertEqual(a.dock.winfo_id(),dock_id)
+        self.assertEqual(len([w for w in r.winfo_children() if isinstance(w,tk.Toplevel)]),1)
+        a.restore_existing_instance(); self.pump(.2)
+        self.assertEqual(a.query.get(),'Andrew')
+        self.assertEqual(len([w for w in r.winfo_children() if isinstance(w,tk.Toplevel)]),1)
+
     def test_windows(self):
         a=self.app;r=self.root
         self.assertEqual(r.title(),'Contacts Manager')
@@ -527,23 +548,203 @@ class WindowTests(unittest.TestCase):
         with patch.object(a,'call') as call:
             a.keypad_value.set('Connor'); self.assertFalse(a.keypad_choices)
             a.keypad_value.set('Ali'); self.pump(.08)
-            self.assertEqual([n for _,n in a.keypad_choices],['3105550103','3105550104'])
+            self.assertEqual([n for _,n in a.keypad_choices],[None])
             self.assertTrue(a.keypad_results.winfo_ismapped())
-            a.keypad_entry.event_generate('<Down>'); self.pump(.05)
             a.keypad_entry.event_generate('<Return>'); self.pump(.05)
-            self.assertEqual(a.keypad_value.get(),'3105550104'); call.assert_not_called()
-            a.keypad_call.invoke(); call.assert_called_once_with({'name':'3105550104','phones':['3105550104']},r)
+            self.assertEqual([n for _,n in a.keypad_choices],[None,'3105550103','3105550104'])
+            a.keypad_entry.event_generate('<Down>'); a.keypad_entry.event_generate('<Down>'); self.pump(.05)
+            a.keypad_entry.event_generate('<Return>'); self.pump(.05)
+            self.assertEqual(a.keypad_value.get(),'Alice Brown'); call.assert_not_called()
+            self.assertEqual(a.keypad_selected[:2],('Alice Brown','3105550104'))
+            a.keypad_entry.event_generate('<Return>'); self.pump(.05); call.assert_not_called()
+            a.keypad_call.invoke(); call.assert_called_once_with({'name':'Alice Brown','phones':['3105550104']},r)
             call.reset_mock()
             a.keypad_value.set('Ali'); self.pump(.05)
-            box=a.keypad_results; x,y,w,h=box.bbox(0)
-            box.event_generate('<ButtonPress-1>',x=x+2,y=y+h//2)
-            box.event_generate('<ButtonRelease-1>',x=x+2,y=y+h//2); self.pump(.08)
-            self.assertEqual(a.keypad_value.get(),'3105550103'); call.assert_not_called()
+            card=a.keypad_cards[0][0][3]
+            card.event_generate('<ButtonPress-1>',x=2,y=2)
+            card.event_generate('<ButtonRelease-1>',x=2,y=2); self.pump(.08)
+            self.assertIsNone(a.keypad_selected); self.assertEqual(a.keypad_value.get(),'Ali')
+            card=a.keypad_cards[a.keypad_card_indices.index(1)][0][3]
+            card.event_generate('<ButtonPress-1>',x=2,y=2)
+            card.event_generate('<ButtonRelease-1>',x=2,y=2); self.pump(.08)
+            self.assertEqual(a.keypad_value.get(),'Alice Brown'); self.assertEqual(a.keypad_selected[1],'3105550103'); call.assert_not_called()
             a.keypad_entry.event_generate('<Escape>'); self.pump(.08)
             self.assertEqual(a.keypad_value.get(),''); self.assertIs(r.focus_get(),a.entry)
         a.keypad_value.set('Ali'); a.keypad_entry.focus_force(); a.keypad_focus(); self.pump(.06)
         a.info.event_generate('<ButtonPress-1>',x=2,y=2); self.pump(.06)
         self.assertFalse(a.keypad_results.winfo_ismapped()); self.assertIs(r.focus_get(),a.entry)
+
+    def test_first_name_then_last_name_everywhere(self):
+        from graph_client import normalize
+        from microsoft_csv import parse_csv
+        from phone_import import parse_vcf
+        a=self.app
+        records=[dict(normalize({'id':i,'displayName':d,'givenName':f,'surname':l,'mobilePhone':n}),source='microsoft')
+                 for i,d,f,l,n in [('a','Zebra, Ann','Ann','Zebra','3105550101'),
+                                    ('b','Aardvark, Anna','Anna','Aardvark','3105550102'),
+                                    ('c','Brown, Ann','Ann','Brown','3105550103'),
+                                    ('d','Smith, Bob','Bob','Smith','3105550104')]]
+        csv_path=Path(self.temp.name)/'names.csv'
+        csv_path.write_text('First Name,Middle Name,Last Name,Phone\nAnn,Zoe,Adams,3105550105\n')
+        csv_record=parse_csv(csv_path)[0]; records.append(csv_record)
+        vcf=Path(self.temp.name)/'names.vcf'
+        vcf.write_text('BEGIN:VCARD\nVERSION:3.0\nN:Clark;Ann;Zoe;;\nFN:Clark, Ann\nTEL:3105550106\nEND:VCARD\n')
+        vcf_record=dict(parse_vcf(vcf)[0],source='phone'); records.append(vcf_record)
+        for i,name,n in [('e','Davis, Ann','3105550107'),('f','- Ann','3105550108'),('g','(Unnamed contact)','3105550109')]:
+            records.append(dict(id=i,name=name,phones=[n],company='',email='',source='demo'))
+        a.raw_contacts=records; a.apply_preferences(); self.pump()
+        expected=[csv_record['id'],'c',vcf_record['id'],'e','a','b','d','f','g']
+        self.assertEqual(list(a.tree.get_children()),expected)
+        for c in records: a.prefs.add('Favorites',c['id'])
+        a.render_dock(); a.toggle_dock(); self.pump()
+        self.assertEqual([c['id'] for c in a.favorite_contacts()],expected)
+        a.dock_query.set('Ann'); self.pump()
+        self.assertEqual([c['id'] for c in sorted((c for c in a.contacts if cm.matches(c,'Ann')),key=a.dock_sort_key)],expected[:6]+['f'])
+        a.keypad_focus(); a.keypad_entry.focus_force(); a.keypad_value.set('Ann'); self.pump()
+        self.assertEqual([n for _,n in a.keypad_choices],['3105550105','3105550103','3105550106','3105550107','3105550101','3105550102','3105550108'])
+        a.sort_by('name'); self.assertEqual(list(a.tree.get_children()),list(reversed(expected[:7]))+expected[7:])
+        a.prefs.edit('a',{'name':'Aaron Zebra','quick_name':'Aaron Zebra'}); a.apply_preferences()
+        a.sort_by('name'); self.assertEqual(a.visible_contacts()[0]['id'],'a')
+
+    def test_keypad_card_overlay_geometry(self):
+        a=self.app; r=self.root
+        a.raw_contacts=[{'id':str(i+50),'name':f'Connor Person {i:02d}','company':'','phones':[f'31055501{i:02d}'],'email':'','source':'demo'} for i in range(12)]
+        a.apply_preferences(); self.pump()
+        before=(a.keypad_keys_frame.winfo_y(),a.keypad_keys_frame.winfo_height(),a.sidebar_canvas.winfo_rooty())
+        a.keypad_focus(); a.keypad_entry.focus_force(); a.keypad_value.set('Con'); self.pump(.12)
+        self.assertTrue(a.keypad_results.winfo_ismapped()); self.assertEqual(a.keypad_results.winfo_manager(),'place')
+        self.assertEqual(len(a.keypad_cards),6); self.assertEqual(a.keypad_canvas.winfo_height(),4*(a.keypad_result_height+2))
+        self.assertEqual(before,(a.keypad_keys_frame.winfo_y(),a.keypad_keys_frame.winfo_height(),a.sidebar_canvas.winfo_rooty()))
+        self.assertEqual(a.keypad_results.winfo_rooty(),a.keypad_keys_frame.winfo_rooty())
+        self.assertEqual(a.keypad_results.winfo_width(),a.keypad_keys_frame.winfo_width())
+        self.assertIs(r.focus_get(),a.keypad_entry)
+        card=a.keypad_cards[0][0][0]; a.update_keypad_results(); self.assertIs(card,a.keypad_cards[0][0][0])
+        for _ in range(8): a.keypad_entry.event_generate('<Down>')
+        self.pump(.08); self.assertEqual(a.keypad_choice_index,8); self.assertGreater(a.keypad_canvas.yview()[0],0)
+        with patch.object(a,'call') as call:
+            a.keypad_entry.event_generate('<Return>'); self.pump(.08)
+            self.assertEqual(a.keypad_value.get(),'Connor Person 08'); self.assertEqual(a.keypad_selected[1],'3105550108'); call.assert_not_called()
+            self.assertFalse(a.keypad_results.winfo_ismapped())
+        a.keypad_value.set('Con'); self.pump(.08)
+        a.keypad_entry.event_generate('<Escape>'); self.pump(.08)
+        self.assertEqual(a.keypad_value.get(),''); self.assertIs(r.focus_get(),a.entry)
+        self.assertFalse(a.keypad_results.winfo_ismapped())
+
+    def test_keypad_search_reuses_cards_and_scrolls(self):
+        a=self.app; r=self.root
+        a.raw_contacts=[{'id':str(i+500),'name':f'Connor Person {i:04d}' if i%2==0 else f'Nancy Person {i:04d}','company':'Connor','phones':[f'31055{i:05d}'],'email':'','source':'demo'} for i in range(1313)]
+        a.apply_preferences(); self.pump(.06)
+        a.keypad_focus(); a.keypad_entry.focus_force(); a.keypad_value.set('o'); self.pump(.06)
+        self.assertEqual(len(a.keypad_choices),150)
+        self.assertEqual(len(a.keypad_cards),6)
+        cards=tuple(row[0][0] for row in a.keypad_cards)
+        index=a.keypad_index
+        for q in ('con','connor person 00','nancy','xxyy','con','connor person 013','n','con'):
+            a.keypad_value.set(q); self.pump(.03)
+            self.assertEqual(tuple(row[0][0] for row in a.keypad_cards),cards)
+            self.assertIs(a.keypad_index,index)
+            expected=[(c,line) for c in sorted(a.contacts,key=lambda c:cm.search_name_sort_key(c,cm.normalized_search_query(q))) if cm.matches(c,q) for line in c['lines'] if cm.dialable(line['number'])][:150]
+            self.assertEqual([n for _,n in a.keypad_choices],[line['number'] for _,line in expected])
+            if expected:
+                self.assertEqual(a.keypad_card_indices[0],0)
+                self.assertEqual(a.keypad_cards[0][0][3].cget('text'),expected[0][0].get('quick_name') or expected[0][0]['name'])
+        a.keypad_canvas.yview_moveto(1); self.pump(.07)
+        self.assertGreater(a.keypad_canvas.yview()[0],.9)
+        index_to_click=149; slot=a.keypad_card_indices.index(index_to_click)
+        expected=a.keypad_choices[index_to_click][1]
+        with patch.object(a,'call') as call:
+            card=a.keypad_cards[slot][0][3]
+            card.event_generate('<ButtonPress-1>',x=2,y=2); card.event_generate('<ButtonRelease-1>',x=2,y=2); self.pump(.05)
+            self.assertEqual(a.keypad_selected[1],expected); self.assertEqual(a.keypad_value.get(),a.keypad_selected[0]); call.assert_not_called()
+        a.keypad_value.set('con'); self.pump(.05)
+        a.keypad_select(149); self.pump(.05)
+        self.assertGreater(a.keypad_canvas.yview()[0],.9)
+        a.keypad_entry.event_generate('<Return>'); self.pump(.05)
+        self.assertEqual(a.keypad_selected[1],expected); self.assertEqual(a.keypad_value.get(),a.keypad_selected[0])
+        a.keypad_value.set('new person'); self.assertFalse(a.keypad_choices)
+        a.raw_contacts=[{'id':'new','name':'New Person','company':'','phones':['3105551234'],'email':'','source':'demo'}]
+        a.apply_preferences(); self.pump(.06)
+        self.assertEqual([n for _,n in a.keypad_choices],['3105551234'])
+        self.assertIsNot(a.keypad_index,index)
+
+    def test_keypad_selected_name_and_safe_reset(self):
+        a=self.app; r=self.root
+        a.raw_contacts=[dict(id='work',name='Randall, Ben (Business Line)',first_name='Ben',last_name='Randall',phones=['3105550101'],company='',email='',source='demo'),
+                        dict(id='cell',name='Randall, Ben (Cell)',first_name='Ben',last_name='Randall',phones=['3105550102'],company='',email='',source='demo')]
+        a.apply_preferences(); self.pump(.05)
+        a.keypad_focus(); a.keypad_entry.focus_force()
+        with patch.object(a,'call') as call:
+            for number in ('3105550101','3105550102'):
+                a.keypad_value.set('Ben'); self.pump(.05)
+                self.assertEqual([n for _,n in a.keypad_choices],[None])
+                a.keypad_choose_index(0); self.pump(.05)
+                index=next(i for i,(_,n) in enumerate(a.keypad_choices) if n==number)
+                a.keypad_choose_index(index); self.pump(.05)
+                self.assertEqual(a.keypad_value.get(),'Ben Randall')
+                self.assertEqual(a.keypad_selected[:2],('Ben Randall',number))
+                self.assertFalse(a.keypad_results.winfo_ismapped())
+                a.update_keypad_results(); a.apply_preferences(); self.pump(.05)
+                self.assertFalse(a.keypad_results.winfo_ismapped())
+                call.assert_not_called()
+                a.keypad_call.invoke(); call.assert_called_once_with({'name':'Ben Randall','phones':[number]},r)
+                call.reset_mock()
+            a.keypad_value.set('3105559999'); self.assertIsNone(a.keypad_selected)
+            a.keypad_call.invoke(); call.assert_called_once_with({'name':'3105559999','phones':['3105559999']},r)
+            call.reset_mock()
+            a.keypad_value.set('Ben'); a.keypad_choose_index(0); a.keypad_choose_index(1); a.keypad_keys['4'].invoke()
+            self.assertEqual(a.keypad_value.get(),'4'); self.assertIsNone(a.keypad_selected)
+            a.keypad_value.set('Ben'); a.keypad_choose_index(0); a.keypad_choose_index(1); a.keypad_clear.invoke()
+            self.assertEqual(a.keypad_value.get(),''); self.assertIsNone(a.keypad_selected)
+            a.keypad_value.set('Ben'); a.keypad_choose_index(0); a.keypad_choose_index(1); a.keypad_entry.event_generate('<Escape>'); self.pump(.05)
+            self.assertEqual(a.keypad_value.get(),''); self.assertIsNone(a.keypad_selected); self.assertIs(r.focus_get(),a.entry)
+            call.assert_not_called()
+        self.assertEqual(cm.keypad_person_name(dict(name='Smith, Alex (Home)')),'Alex Smith')
+
+    def test_prefix_ranking_and_grouped_keypad(self):
+        a=self.app; r=self.root
+        records=[('abe','Abe Smith','3105550101'),('ben','Ben Randall (Business Line)','3105550102'),('ben2','Ben Randall (Cell)','3105550103'),('ben3','Ben Randall (Mobile Phone)','+1 3105550103'),('bea','Beatrice Adams','3105550104'),('al','Alice Benson','3105550105'),('bob','Bob Smith','3105550106')]
+        a.raw_contacts=[dict(id=i,name=n,phones=[p],company='Ben' if i=='bob' else '',email='',source='demo') for i,n,p in records]
+        a.apply_preferences(); self.pump(.05)
+        a.query.set('be'); self.pump(.05)
+        expected=['Beatrice Adams','Ben Randall','Alice Benson','Abe Smith']
+        self.assertEqual([c['name'] for c in a.visible_contacts()],expected)
+        a.sort_by('name'); self.assertEqual([c['name'] for c in a.visible_contacts()],['Ben Randall','Beatrice Adams','Alice Benson','Abe Smith'])
+        a.sort_by('name'); a.query.set('')
+        a.toggle_dock(); self.pump(.05); a.dock_query.set('be'); self.pump(.05)
+        self.assertEqual([w.winfo_children()[0].winfo_children()[0].cget('text').strip() for w in a.inner.winfo_children()],expected)
+        a.keypad_focus(); a.keypad_entry.focus_force(); a.keypad_value.set('be'); self.pump(.05)
+        self.assertEqual([d[0] for d in a.keypad_details],expected)
+        self.assertEqual(a.keypad_details[1][5],'group')
+        self.assertEqual(a.keypad_details[1][7],2)
+        cards=tuple(x[0][0] for x in a.keypad_cards)
+        with patch.object(a,'call') as call:
+            a.keypad_choose_index(1); self.pump(.05)
+            self.assertEqual([d[5] for d in a.keypad_details],['line','group','child','child','line','line'])
+            self.assertEqual(a.keypad_value.get(),'be'); self.assertIsNone(a.keypad_selected); call.assert_not_called()
+            a.keypad_choose_index(1); self.pump(.05)
+            self.assertEqual(len(a.keypad_details),4)
+            a.keypad_choose_index(1); self.pump(.05)
+            self.assertEqual(tuple(x[0][0] for x in a.keypad_cards)[:len(cards)],cards)
+            n=a.keypad_details[3][2]
+            a.keypad_choose_index(3); self.pump(.05)
+            self.assertEqual(a.keypad_value.get(),'Ben Randall'); self.assertEqual(a.keypad_selected[1],n); call.assert_not_called()
+            a.keypad_call.invoke(); call.assert_called_once_with({'name':'Ben Randall','phones':[n]},r)
+        a.keypad_value.set('abe'); self.pump(.05)
+        self.assertEqual([d[0] for d in a.keypad_details],['Abe Smith'])
+
+    def test_native_transition_configuration(self):
+        # Mock Win32 at the API boundary; a real DWM compositor is not available
+        # in Linux. Check pointer types, BOOL, attribute, and one call per HWND.
+        import ctypes
+        from unittest.mock import Mock
+        a=self.app
+        get=Mock(return_value=1234); setter=Mock(return_value=0)
+        fake=Mock(); fake.user32.GetAncestor=get; fake.dwmapi.DwmSetWindowAttribute=setter
+        with patch.object(cm.os,'name','nt'), patch.object(ctypes,'windll',fake,create=True):
+            a.configure_native_transitions(); a.configure_native_transitions()
+        setter.assert_called_once(); args=setter.call_args.args
+        self.assertEqual(args[0:2],(1234,3)); self.assertEqual(args[2]._obj.value,1)
+        self.assertEqual(args[3],ctypes.sizeof(args[2]._obj)); self.assertTrue(a.native_transition_disabled)
 
     def test_phone_icons_and_light_theme(self):
         a=self.app; r=self.root

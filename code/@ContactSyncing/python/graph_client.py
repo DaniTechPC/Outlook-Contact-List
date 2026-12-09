@@ -10,6 +10,7 @@ def normalize(raw):
         for phone in values:
             if phone: labels.setdefault(phone, []).append(label)
     return {'phone_labels': labels, 'id': raw['id'], 'name': raw.get('displayName') or '(Unnamed contact)',
+            'first_name': raw.get('givenName') or '', 'last_name': raw.get('surname') or '',
             'quick_name': ' '.join(filter(None,(raw.get('givenName'),raw.get('surname')))),
             'company': raw.get('companyName') or '', 'phones': list(dict.fromkeys(p for p in phones if p)),
             'email': ', '.join(e.get('address','') for e in (raw.get('emailAddresses') or []) if e.get('address'))}
