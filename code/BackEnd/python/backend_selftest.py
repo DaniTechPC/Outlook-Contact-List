@@ -103,6 +103,22 @@ class BackendTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): graph.token()
         self.assertIsNone(graph.account)
 
+    def test_teams_desktop_handoff(self):
+        import os, webbrowser
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'@CallForwarding'/'python'))
+        from teams_call import launch_call, call_url
+        with patch.object(os,'startfile',create=True) as native, patch.object(webbrowser,'open') as browser:
+            self.assertEqual(launch_call('3105550101'),'desktop')
+            native.assert_called_once_with('msteams://teams.microsoft.com/l/call/0/0?users=4%3A%2B13105550101')
+            browser.assert_not_called()
+            native.side_effect=OSError('Unavailable')
+            browser.return_value=True
+            self.assertEqual(launch_call('3105550101'),'browser')
+            browser.assert_called_once_with(call_url('3105550101'))
+            browser.return_value=False
+            with self.assertRaises(RuntimeError): launch_call('3105550101')
+            with self.assertRaises(ValueError): launch_call('123')
+
     def test_phone(self):
         raw = 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Test\\, Person\r\nitem1.TEL;TYPE=CELL:+13105550100\r\nEMAIL:test@example.invalid\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:Second\r\n Person\r\nTEL;VALUE=uri:tel:+13105550101\r\nEND:VCARD\r\n'
         with tempfile.TemporaryDirectory() as directory:
@@ -113,6 +129,68 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(p.read_bytes(),raw.encode())
             p.write_text('BEGIN:VCARD\nVERSION:3.0\n')
             with self.assertRaises(ValueError): phone_import.parse_vcf(p)
+
+    def test_microsoft_csv_formats(self):
+        import csv
+        from microsoft_csv import parse_csv
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'outlook.CSV'
+            rows=[['First Name','Last Name','Company','Business Phone','Business Phone 2','Home Phone','Mobile Phone','E-mail Address','E-mail 2 Address','Notes'],
+                  ['José','Smith','Example, Inc.','+13105550100','3105550101','3105550102','3105550103','test@example.invalid','other@example.invalid','line 1\nline 2'],
+                  ['Alex','Jones','','','','','3105550104','','','']]
+            with path.open('w',encoding='utf-8-sig',newline='') as f: csv.writer(f).writerows(rows)
+            before=path.read_bytes(); result=parse_csv(path)
+            self.assertEqual(path.read_bytes(),before)
+            self.assertEqual(result[0]['name'],'José Smith')
+            self.assertEqual(result[0]['company'],'Example, Inc.')
+            self.assertEqual(len(result[0]['phones']),4)
+            self.assertEqual(result[0]['phone_labels']['3105550101'],['Business'])
+            self.assertEqual(result[0]['phone_labels']['3105550103'],['Mobile'])
+            self.assertEqual(result[0]['email'],'test@example.invalid, other@example.invalid')
+            with path.open('w',encoding='utf-8-sig',newline='') as f: csv.writer(f).writerows([rows[0],rows[2],rows[1],rows[1]])
+            self.assertEqual({c['id'] for c in parse_csv(path)},{c['id'] for c in result})
+            with path.open('w',encoding='utf-8-sig',newline='') as f:
+                csv.writer(f).writerows([['Name','Company','Phones','Email'],['Alex Jones','',"'+13105550104; +44 20 7946 0958; 3105550105;ext=3",'test@example.invalid']])
+            self.assertEqual(parse_csv(path)[0]['phones'],['+13105550104','+44 20 7946 0958','3105550105;ext=3'])
+            path.write_text('Name;Company;Phone;Email\nRenée;Example;00123456789;test@example.invalid\n',encoding='cp1252')
+            self.assertEqual(parse_csv(path)[0]['name'],'Renée')
+            self.assertEqual(parse_csv(path)[0]['phones'],['00123456789'])
+            path.write_text('Name,Phone\nTest User,+13105550100\n',encoding='utf-16')
+            self.assertEqual(parse_csv(path)[0]['name'],'Test User')
+            for bad in ('unknown,columns\n1,2\n','Name,Phone\nTest,123,extra\n','Name,Phone\n"unterminated,123\n'):
+                path.write_text(bad)
+                with self.assertRaises(ValueError): parse_csv(path)
+
+    def test_microsoft_csv_sources_and_grouping(self):
+        from contact_grouping import merge_contacts
+        from graph_client import normalize
+        cfg={'tenant_id':'12345678-1234-1234-1234-123456789abc','client_id':'12345678-1234-1234-1234-123456789abc','expected_email':'test@example.invalid'}
+        with tempfile.TemporaryDirectory() as directory, patch.object(contact_storage,'CONTACTS_DIR',Path(directory)), patch.object(contact_sources,'CONTACTS_DIR',Path(directory)):
+            folder=Path(directory)/'Microsoft'; folder.mkdir()
+            path=folder/'manual.csv'; path.write_text('Name,Company,Mobile Phone,Business Phone\nAlex Smith,Example,3105550100,3105550101\n')
+            other=folder/'other-profile'; other.mkdir(); (other/'private.csv').write_text('Name,Phone\nPrivate Contact,3105550199\n')
+            local,demo,_,_,counts,warnings=contact_sources.load_sources({})
+            self.assertFalse(demo); self.assertFalse(warnings)
+            self.assertEqual(len(local),1); self.assertEqual(counts['microsoft_csv'],1)
+            self.assertEqual(counts['microsoft'],0)
+            raw=[{'id':'graph1','displayName':'Alex Smith','mobilePhone':'+13105550100'}]
+            snapshot=contact_storage.save_microsoft(cfg['tenant_id'],'profile',cfg['expected_email'],raw,[],'Current')
+            snapshot_bytes=snapshot.read_bytes(); csv_bytes=path.read_bytes()
+            for live in (None,([normalize(raw[0])],'profile',cfg['expected_email'])):
+                contacts,demo,_,_,counts,warnings=contact_sources.load_sources(cfg,live)
+                self.assertFalse(demo); self.assertFalse(warnings)
+                self.assertEqual(counts['microsoft'],1); self.assertEqual(counts['microsoft_csv'],1)
+                grouped=merge_contacts(contacts)
+                self.assertEqual(len(grouped),1); self.assertEqual(len(grouped[0]['phones']),2)
+                self.assertEqual(grouped[0]['id'],'graph1')
+            self.assertEqual(snapshot.read_bytes(),snapshot_bytes); self.assertEqual(path.read_bytes(),csv_bytes)
+            other_cfg=dict(cfg,expected_email='other@example.invalid')
+            self.assertEqual([c['source'] for c in contact_sources.load_sources(other_cfg)[0]],['microsoft_csv'])
+            bad=folder/'bad.csv'; bad.write_text('Bad,Header\n1,2\n')
+            contacts,_,_,_,_,warnings=contact_sources.load_sources(cfg)
+            self.assertEqual(len(contacts),2); self.assertIn('Microsoft/bad.csv',warnings[0])
+            path.unlink(); bad.unlink()
+            self.assertEqual(len(contact_sources.load_sources(cfg)[0]),1)
 
     def test_cached_token(self):
         from unittest.mock import Mock

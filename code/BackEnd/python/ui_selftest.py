@@ -27,6 +27,59 @@ class WindowTests(unittest.TestCase):
         while time.monotonic()<end:self.root.update();time.sleep(.01)
     def tearDown(self):
         self.app.exit();self.temp.cleanup()
+    def test_manual_microsoft_csv_refresh(self):
+        import contact_sources
+        a=self.app
+        folder=Path(self.temp.name)/'Microsoft'; folder.mkdir()
+        path=folder/'manual.csv'
+        path.write_text('Name,Company,Mobile Phone,Business Phone\nAlex Smith,Example,3105550100,3105550101\n')
+        with patch.object(cm,'load_sources',side_effect=contact_sources.load_sources), patch.object(contact_sources,'CONTACTS_DIR',Path(self.temp.name)), patch.object(cm,'last_sync',return_value=None):
+            a.refresh(); self.pump()
+            self.assertEqual(len(a.contacts),1)
+            contact=a.contacts[0]; self.assertEqual(contact['name'],'Alex Smith')
+            self.assertEqual(len(contact['phones']),2)
+            self.assertIn('Microsoft CSV: 1',a.info.cget('text'))
+            a.query.set('Example'); self.assertEqual(a.tree.get_children(),())
+            a.query.set('Alex'); self.assertEqual(a.tree.get_children(),(contact['id'],))
+            a.toggle_dock(); self.pump()
+            a.dock_query.set('Alex'); self.pump()
+            self.assertTrue(a.expanded)
+            self.assertEqual(a.inner.winfo_children()[0].winfo_children()[0].winfo_children()[0].cget('text').strip(),contact['name'])
+            a.add_group('Favorites',contact); self.assertIn(contact['id'],a.favorites())
+            a.refresh(); self.pump(); self.assertIn(contact['id'],a.favorites())
+            path.write_text('Name,Company,Phone\nTaylor Jones,Example,3105550102\n')
+            a.refresh(); self.pump()
+            self.assertEqual([c['name'] for c in a.contacts],['Taylor Jones'])
+
+    def test_personal_name_only_search(self):
+        from graph_client import normalize
+        from phone_import import parse_vcf
+        a=self.app
+        records=[dict(normalize({'id':'connor','displayName':'Connor Smith','givenName':'Connor','surname':'Smith','mobilePhone':'3105550101'}),source='microsoft'),
+                 dict(normalize({'id':'nancy','displayName':'Nancy Brown - contact Connor','givenName':'Nancy','surname':'Brown','companyName':'Connor Inc','emailAddresses':[{'address':'connor@example.invalid'}],'personalNotes':'Ask Connor','mobilePhone':'3105550102'}),source='microsoft'),
+                 {'id':'susan','name':'Susan Jones (Connor referral)','company':'Connor','email':'connor@example.invalid','phones':['3105550103'],'source':'demo'},
+                 {'id':'connor-home','name':'Connor Smith (Home)','company':'Other','email':'','phones':['3105550104'],'source':'demo'}]
+        vcf=Path(self.temp.name)/'test.vcf'
+        vcf.write_text('BEGIN:VCARD\nVERSION:3.0\nN:White;Alice;;;\nFN:Alice White - Connor referral\nORG:Connor\nTEL:3105550105\nEND:VCARD\n')
+        records+=parse_vcf(vcf)
+        a.raw_contacts=records; a.apply_preferences(); self.pump()
+        a.toggle_dock(); self.pump()
+        for query, expected in [('con',['Connor Smith']),('SMITH CON',['Connor Smith']),('brown',['Nancy Brown - contact Connor']),('white',['Alice White - Connor referral']),('susan',['Susan Jones (Connor referral)']),('3105550101',[]),('example.invalid',[]),('referral',[]),('Other',[])]:
+            a.query.set(query); a.dock_query.set(query); self.pump(.05)
+            self.assertEqual([c['name'] for c in a.visible_contacts()],expected,query)
+            self.assertEqual(len(a.tree.get_children()),len(expected),query)
+            if expected:
+                self.assertEqual(len(a.inner.winfo_children()),1,query)
+                self.assertEqual([c['name'] for c in a.contacts if cm.matches(c,query)],expected,query)
+            else:
+                self.assertFalse(any(cm.matches(c,query) for c in a.contacts),query)
+                self.assertEqual(a.inner.winfo_children()[0].cget('text'),'No matching contacts',query)
+        # Direct dialing remains separate from contact filtering.
+        with patch.object(a,'call') as call:
+            a.dock_query.set('3105550101'); a.dock_entry.focus_force(); self.pump(.05)
+            a.dock_entry.event_generate('<Return>'); self.pump(.05)
+            call.assert_called_once_with({'name':'3105550101','phones':['3105550101']},a.dock)
+
     def test_windows(self):
         a=self.app;r=self.root
         self.assertEqual(r.title(),'Contacts Manager')
@@ -41,8 +94,9 @@ class WindowTests(unittest.TestCase):
         a.toggle_dock();self.pump();a.show();self.pump();self.assertFalse(a.expanded)
         self.assertEqual(len([w for w in r.winfo_children() if isinstance(w,tk.Toplevel)]),1)
     def test_search_groups(self):
-        a=self.app;a.query.set('5550101');self.assertEqual(a.tree.get_children(),('1',))
-        a.query.set('Other');self.assertEqual(a.tree.get_children(),('5',));a.query.set('')
+        a=self.app;a.query.set('5550101');self.assertEqual(a.tree.get_children(),())
+        a.query.set('Other');self.assertEqual(a.tree.get_children(),())
+        a.query.set('Taylor');self.assertEqual(a.tree.get_children(),('5',));a.query.set('')
         a.toggle_dock();self.pump();a.dock_query.set('Susan Taylor');self.pump();self.assertEqual(len(a.inner.winfo_children()),1)
         c=a.contacts[-1];a.add_group('Favorites',c);a.add_group('Favorites',c);self.assertEqual(a.notice.cget('text'),'Duplicate Found')
         self.assertTrue(a.prefs.add_group('Family'));a.add_group('Family',c);a.select_group('Family');self.assertEqual(a.tree.get_children(),('5',))
@@ -59,7 +113,7 @@ class WindowTests(unittest.TestCase):
             self.pump(.10)
         # Empty / placeholder queries have no clear button.
         self.assertFalse(a.clear_search.winfo_ismapped())
-        a.query.set('Other'); self.pump()
+        a.query.set('Taylor'); self.pump()
         self.assertTrue(a.clear_search.winfo_ismapped())
         self.assertEqual(a.tree.get_children(),('5',))
         a.clear_search.invoke(); self.pump()
@@ -87,11 +141,11 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(a.dock_clear_search.winfo_ismapped())
         a.dock_query.set('Susan'); self.pump()
         self.assertTrue(a.dock_clear_search.winfo_ismapped())
-        row=a.inner.winfo_children()[0]; info,button=row.winfo_children()
+        row=a.inner.winfo_children()[0]; info,button,*_=row.winfo_children()
         hover(info.winfo_children()[0]); self.assertEqual(row.cget('bg'),cm.ROW_HOVER)
         hover(button); self.assertEqual(button.cget('text'),a.STAR)
         button.invoke(); self.pump(); self.assertIn('5',a.favorites())
-        row=a.inner.winfo_children()[0]; info,button=row.winfo_children()
+        row=a.inner.winfo_children()[0]; info,button,*_=row.winfo_children()
         hover(button); self.assertEqual(button.cget('text'),a.MINUS)
         self.assertEqual(a.style.lookup(button.cget('style'),'foreground'),cm.RED)
         with patch.object(a,'confirm',return_value=True): button.invoke(); self.pump()
@@ -108,11 +162,13 @@ class WindowTests(unittest.TestCase):
             a.reload_sources()
         a.busy=True; a.messages.put(('error','Simulated connection failure')); self.pump(.35)
         self.assertIn('m1',a.tree.get_children())
-        self.assertIn('cached Outlook contacts',a.status.get())
+        self.assertEqual(a.status.get(),'Last Sync: Not yet synced')
+        self.assertTrue(any('Simulated connection failure' in e[2] for e in a.error_log))
         with patch.object(cm,'load_sources',return_value=([],False,'mailbox:test',None,{},['Unreadable cache'])):
             a.reload_sources()
         self.assertIn('m1',a.tree.get_children())
-        self.assertIn('Sync failed',a.status.get())
+        self.assertEqual(a.status.get(),'Last Sync: Not yet synced')
+        self.assertTrue(any('Unreadable cache' in e[2] for e in a.error_log))
         a.config_error='Invalid configuration'; a.graph=None
         with patch.object(cm,'Graph') as graph:
             a.start(False); self.pump(); graph.assert_not_called()
@@ -136,7 +192,7 @@ class WindowTests(unittest.TestCase):
             self.assertTrue(button.cget('image'))
         for image in a.clear_icons:
             self.assertTrue(image.transparency_get(0,0))
-            self.assertGreater(min(image.get(12,12)),235)
+            self.assertEqual(tuple(image.get(12,12)),(112,65,196))
 
     def test_five_speed_dial_rows_and_alphabetical_order(self):
         a=self.app
@@ -172,7 +228,8 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(len(a.tree.get_children()),1)
         a.expanded_contacts.add(c['id']); a.render(); self.assertEqual(len(a.tree.get_children()),3)
         child=next(iter(a.number_rows)); a.tree.selection_set(child); self.assertEqual(len(a.selected()['phones']),1)
-        a.query.set('5550101'); self.assertEqual(len(a.tree.get_children()),3); a.query.set('')
+        a.query.set('5550101'); self.assertEqual(len(a.tree.get_children()),0)
+        a.query.set('Alex Smith'); self.assertEqual(len(a.tree.get_children()),3); a.query.set('')
         a.toggle_dock(); self.pump(); self.assertEqual(len(a.inner.winfo_children()),1)
         a.toggle_dock_contact(c); self.pump(); self.assertEqual(len(a.inner.winfo_children()),3)
         with patch.object(a,'confirm',return_value=True): a.remove_group('Favorites',c)
@@ -241,7 +298,7 @@ class WindowTests(unittest.TestCase):
         a.toggle_sidebar_contact(a.contacts[0]); self.pump()
         self.assertEqual(len(a.sidebar_inner.winfo_children()),4)
         with patch.object(a,'call') as call:
-            a.sidebar_inner.winfo_children()[1].invoke()
+            a.sidebar_inner.winfo_children()[1].winfo_children()[0].invoke()
             self.assertEqual(call.call_args.args[0]['phones'],['3105550101'])
             self.assertIs(call.call_args.args[1],self.root)
         with patch.object(a,'confirm',return_value=True): a.remove_group('Favorites',a.contacts[0])
@@ -453,6 +510,84 @@ class WindowTests(unittest.TestCase):
         check_menu(a.inner.winfo_children()[2],5,5,a.dock,['3105550101'])
         self.assertEqual(a.modal,0)
 
+    def test_name_buckets_and_dialpad_contact_selection(self):
+        a=self.app; r=self.root
+        names=[('- Special',['3105550100']),('Zoe Jones',['3105550101']),('(Unnamed contact)',['3105550102']),('Alice Brown',['3105550103','3105550104']),('Unknown Contact',['3105550105']),('123 Number',['3105550106']),('No Name',['3105550107']),('Bob NoPhone',[])]
+        a.raw_contacts=[{'id':str(i+20),'name':name,'company':'Connor Inc','phones':phones,'email':'','source':'demo'} for i,(name,phones) in enumerate(names)]
+        a.apply_preferences(); self.pump()
+        order=lambda:[c['name'] for c in a.visible_contacts()]
+        self.assertEqual(order()[:3],['Alice Brown','Bob NoPhone','Zoe Jones'])
+        self.assertEqual(order()[3:5],['- Special','123 Number'])
+        self.assertEqual(set(order()[-3:]),{'(Unnamed contact)','Unknown Contact','No Name'})
+        a.sort_by('name'); self.assertEqual(order()[:3],['Zoe Jones','Bob NoPhone','Alice Brown'])
+        self.assertEqual(set(order()[-3:]),{'(Unnamed contact)','Unknown Contact','No Name'})
+        self.assertEqual([c['name'] for c in sorted(a.contacts,key=a.dock_sort_key)][:3],['Alice Brown','Bob NoPhone','Zoe Jones'])
+        self.assertEqual(cm.name_sort_key('Unnamed Contact 2')[0],2)
+        a.keypad_entry.focus_force(); a.keypad_focus(); self.pump(.06)
+        with patch.object(a,'call') as call:
+            a.keypad_value.set('Connor'); self.assertFalse(a.keypad_choices)
+            a.keypad_value.set('Ali'); self.pump(.08)
+            self.assertEqual([n for _,n in a.keypad_choices],['3105550103','3105550104'])
+            self.assertTrue(a.keypad_results.winfo_ismapped())
+            a.keypad_entry.event_generate('<Down>'); self.pump(.05)
+            a.keypad_entry.event_generate('<Return>'); self.pump(.05)
+            self.assertEqual(a.keypad_value.get(),'3105550104'); call.assert_not_called()
+            a.keypad_call.invoke(); call.assert_called_once_with({'name':'3105550104','phones':['3105550104']},r)
+            call.reset_mock()
+            a.keypad_value.set('Ali'); self.pump(.05)
+            box=a.keypad_results; x,y,w,h=box.bbox(0)
+            box.event_generate('<ButtonPress-1>',x=x+2,y=y+h//2)
+            box.event_generate('<ButtonRelease-1>',x=x+2,y=y+h//2); self.pump(.08)
+            self.assertEqual(a.keypad_value.get(),'3105550103'); call.assert_not_called()
+            a.keypad_entry.event_generate('<Escape>'); self.pump(.08)
+            self.assertEqual(a.keypad_value.get(),''); self.assertIs(r.focus_get(),a.entry)
+        a.keypad_value.set('Ali'); a.keypad_entry.focus_force(); a.keypad_focus(); self.pump(.06)
+        a.info.event_generate('<ButtonPress-1>',x=2,y=2); self.pump(.06)
+        self.assertFalse(a.keypad_results.winfo_ismapped()); self.assertIs(r.focus_get(),a.entry)
+
+    def test_phone_icons_and_light_theme(self):
+        a=self.app; r=self.root
+        a.raw_contacts=[{'id':i,'name':name,'company':'','phones':phones,'email':'','source':'demo'} for i,name,phones in [('1','Alice Smith',['3105550101']),('5','Ben Smith',['3105550102','3105550103']),('7','No Phone',[]),('8','Invalid Phone',['123'])]]
+        a.apply_preferences(); self.pump()
+        self.assertEqual(a.tree.set('1','call'),cm.PHONE_ICON)
+        for cid in ('5','7','8'): self.assertEqual(a.tree.set(cid,'call'),'')
+        self.assertEqual(a.tree['displaycolumns'][0],'call')
+        a.expanded_contacts.add('5'); a.render(); self.pump()
+        child=next(i for i,c in a.number_rows.items() if c['phones']==['3105550103'])
+        self.assertEqual(a.tree.set(child,'call'),cm.PHONE_ICON)
+        with patch.object(a,'call') as call:
+            for cid,number in [('1','3105550101'),(child,'3105550103')]:
+                a.tree.see(cid); a.tree.xview_moveto(0); self.pump(.05)
+                x,y,w,h=a.tree.bbox(cid,'call'); a.tree.event_generate('<ButtonRelease-1>',x=x+w//2,y=y+h//2); self.pump(.05)
+                self.assertEqual(call.call_args.args[0]['phones'],[number])
+            self.assertEqual(call.call_count,2)
+        a.tree.xview_moveto(0); self.pump(.1)
+        x,y,w,h=a.tree.bbox('1','call')
+        a.tree.event_generate('<Motion>',x=x+w//2,y=y+h//2,warp=True); self.pump(.1)
+        self.assertEqual(a.hover_cell,'call')
+        self.assertEqual(a.hover_overlay.cget('bg'),cm.PURPLE)
+        self.assertEqual(a.hover_overlay.winfo_width(),w)
+        self.assertEqual(a.hover_overlay.winfo_height(),h)
+        with patch.object(a,'call') as call:
+            a.hover_overlay.event_generate('<ButtonRelease-1>'); self.pump(.05)
+            call.assert_called_once(); self.assertEqual(call.call_args.args[0]['phones'],['3105550101'])
+        a.clear_hover()
+        a.toggle_dock(); self.pump()
+        a.dock_query.set('Alice'); self.pump()
+        row=a.inner.winfo_children()[0]; icon=next(w for w in row.winfo_children() if isinstance(w,cm.ttk.Button) and w.cget('text')==cm.PHONE_ICON)
+        with patch.object(a,'call') as call:
+            icon.invoke(); call.assert_called_once(); self.assertEqual(call.call_args.args[0]['phones'],['3105550101'])
+        a.dock_query.set('Ben'); self.pump(); row=a.inner.winfo_children()[0]
+        self.assertFalse(any(isinstance(w,cm.ttk.Button) and w.cget('text')==cm.PHONE_ICON for w in row.winfo_children()))
+        a.toggle_dock_contact(a.contact_by_id['5']); self.pump()
+        line=a.inner.winfo_children()[2]; icon=next(w for w in line.winfo_children() if w.cget('text')==cm.PHONE_ICON)
+        with patch.object(a,'call') as call:
+            icon.invoke(); self.assertEqual(call.call_args.args[0]['phones'],['3105550103'])
+        self.assertEqual(r.cget('bg'),'#ffffff')
+        self.assertEqual(a.style.lookup('Primary.TButton','foreground'),cm.ON_PURPLE)
+        self.assertEqual(a.style.lookup(icon.cget('style'),'foreground'),cm.PURPLE)
+        self.assertEqual(a.dock.winfo_width(),370)
+
     def test_native_resize_does_not_rebuild_contacts(self):
         a=self.app; r=self.root
         if sys.platform.startswith('linux'):
@@ -462,6 +597,7 @@ class WindowTests(unittest.TestCase):
         self.pump(.3)
         a.raw_contacts=[{'id':str(i),'name':f'Contact {i:04d}','company':'Example company','phones':['3105550101'],'email':'','source':'demo'} for i in range(1,1314)]
         a.apply_preferences(); self.pump()
+        a.title.event_generate('<Motion>',x=2,y=2,warp=True); self.pump(.08); a.clear_hover()
         self.assertNotIn('resize_columns',r.bind('<Configure>'))
         self.assertEqual(a.tree.bind('<Configure>'),'')
         self.assertEqual(a.tabs_canvas.bind('<Configure>'),'')
@@ -486,5 +622,50 @@ class WindowTests(unittest.TestCase):
         records=list(a.raw_contacts)
         with patch.object(cm,'load_sources',return_value=(records,a.demo,a.profile,None,{},[])), patch.object(a,'render',wraps=a.render) as render:
             a.reload_sources(); render.assert_not_called()
+
+    def test_errors_window_and_call_dispatch(self):
+        a=self.app; r=self.root
+        a.record_error('Configuration','Invalid test config'); a.record_error('Configuration','Invalid test config')
+        a.show_errors(); self.pump(.08)
+        self.assertIn('2 occurrences',a.error_text.get('1.0','end'))
+        a.record_error('Import','Test CSV failure'); self.assertIn('Test CSV failure',a.error_text.get('1.0','end'))
+        self.assertEqual(a.status.get(),'Last Sync: Not yet synced')
+        a.report_callback_error(ValueError,ValueError('Test callback'),None)
+        self.assertIn('Test callback',a.error_text.get('1.0','end'))
+        a.error_window.event_generate('<Escape>'); self.pump(.08)
+        a.demo=False
+        with patch.object(cm,'launch_call',return_value='desktop') as launch:
+            a.call({'name':'Test Person','phones':['3105550101']},r); self.pump(.2)
+            launch.assert_called_once_with('3105550101')
+        with patch.object(cm,'launch_call',side_effect=RuntimeError('Test call failed')):
+            a.call({'name':'Test Person','phones':['3105550101']},r); self.pump(.35)
+        self.assertTrue(any('Test call failed' in e[2] for e in a.error_log))
+        self.assertEqual(a.status.get(),'Last Sync: Not yet synced')
+
+    def test_incremental_render_and_restore(self):
+        a=self.app; r=self.root
+        a.raw_contacts=[{'id':str(i),'name':f'Person {i:04d}','company':'Example','phones':['3105550101'],'email':'','source':'demo'} for i in range(1,1314)]
+        a.apply_preferences(); self.pump(.1)
+        a.title.event_generate('<Motion>',x=2,y=2,warp=True); self.pump(.08); a.clear_hover()
+        with patch.object(a.tree,'insert',wraps=a.tree.insert) as insert, patch.object(a.tree,'delete',wraps=a.tree.delete) as delete, patch.object(a.tree,'item',wraps=a.tree.item) as item:
+            a.render(); insert.assert_not_called(); delete.assert_not_called(); item.assert_not_called()
+            a.sort_by('name'); insert.assert_not_called(); delete.assert_not_called()
+            self.assertEqual(a.tree.get_children()[0],'1313')
+        a.sort_by('name'); a.query.set('Person 0001'); self.pump(.1)
+        self.assertEqual(a.tree.get_children(),('1',))
+        a.query.set(''); self.pump(.1); self.assertEqual(len(a.tree.get_children()),1313)
+        for i in range(2):
+            r.iconify(); self.pump(.2); r.deiconify()
+            if sys.platform.startswith('linux'): r.attributes('-zoomed',True)
+            else: r.state('zoomed')
+            r.focus_force(); self.pump(.3)
+            self.assertTrue(a.manager_maximized()); self.assertTrue(a.dock_suppressed)
+            self.assertEqual(r.cget('bg'),cm.BG)
+            self.assertEqual(a.style.lookup('Contacts.Treeview','fieldbackground'),cm.BG)
+            self.assertEqual(len(a.tree.get_children()),1313)
+            if sys.platform.startswith('linux'): r.attributes('-zoomed',False)
+            else: r.state('normal')
+            self.pump(.25)
+        self.assertTrue(a.dock.winfo_ismapped())
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -5,6 +5,7 @@ from app_paths import CONTACTS_DIR
 from contact_storage import load_demo
 from graph_client import normalize
 from phone_import import parse_vcf
+from microsoft_csv import parse_csv
 
 
 def configured(cfg):
@@ -76,6 +77,17 @@ def local_imports():
                 counts[source] += len(items)
             except (OSError, ValueError) as exc:
                 warnings.append(f'{folder}/{path.name}: {exc}')
+    # Root-level CSVs are explicitly local imports, shared between profiles
+    # like VCFs. Never scan account-specific Graph snapshot subdirectories.
+    for path in sorted((CONTACTS_DIR / 'Microsoft').glob('*')):
+        if not path.is_file() or path.suffix.lower() != '.csv':
+            continue
+        try:
+            items = parse_csv(path)
+            result.extend(items)
+            counts['microsoft_csv'] = counts.get('microsoft_csv', 0) + len(items)
+        except (OSError, ValueError) as exc:
+            warnings.append(f'Microsoft/{path.name}: {exc}')
     return result, counts, warnings
 
 
@@ -93,7 +105,8 @@ def load_sources(cfg, live=None):
     contacts = microsoft + local
     # Do not mix demo records into a real mailbox or a real import.
     demo = not cache_identity(cfg) and not configured(cfg) and not contacts and not warnings and not any(
-        p.is_file() and p.suffix.lower()=='.vcf' for folder in ('Phone','GoogleContacts')
+        p.is_file() and p.suffix.lower()==suffix
+        for folder,suffix in (('Phone','.vcf'),('GoogleContacts','.vcf'),('Microsoft','.csv'))
         for p in (CONTACTS_DIR / folder).glob('*'))
     if demo:
         contacts = [dict(c, source='demo') for c in load_demo()]
